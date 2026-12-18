@@ -31,11 +31,10 @@ The ingestion command extracts selectable PDF text, runs local Tesseract OCR for
 python -m pip install -r app/requirements.txt
 cp app/.env.example app/.env
 python -m pip install -r requirements-audio.txt  # optional local Whisper fallback
-python hackathon/ingest.py
 python app/app.py
 ```
 
-The API can run without a model key. Add `GROQ_API_KEY` to `app/.env` for Whisper and vision OCR; alternatively install `requirements-audio.txt` for local Whisper. The `/voice` page records speech, shows the editable transcript, sends the question to `/ask`, displays its citations, and speaks the answer using browser speech synthesis. Keys are ignored by Git. The first API start also builds the document index if `chunks.jsonl` is missing.
+The API can run without a model key. Add `GROQ_API_KEY` to `app/.env` for Whisper and vision OCR; alternatively install `requirements-audio.txt` for local Whisper. The `/voice` page records speech, shows the editable transcript, sends the question to `/ask`, displays its citations, and speaks the answer using browser speech synthesis. Keys are ignored by Git. The index is built from `DATA_DIR` before the first request is served. Readings of scans, images and audio come from `ingest_cache/`, keyed by file hash, so only changed files are read again. Run `python hackathon/ingest.py` to refresh that cache.
 
 ## Verify
 

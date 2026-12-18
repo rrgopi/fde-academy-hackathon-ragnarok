@@ -27,7 +27,7 @@ Run retrieval measurements with:
 python tools/eval_retrieval.py
 ```
 
-Use `python tools/eval_retrieval.py --reingest` after configuring Groq or installing the local audio extra to refresh the timestamped audio chunks before measuring again.
+The index is rebuilt from `DATA_DIR` on every run. Run `python hackathon/ingest.py` first if scans, images or audio have changed.
 
 ## Scenario verification
 

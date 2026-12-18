@@ -3,21 +3,15 @@ import json
 from collections import defaultdict
 import sys
 from pathlib import Path
-import argparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from hackathon.ingest import build_index
 from hackathon.retriever import HybridRetriever
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--reingest", action="store_true", help="refresh parsed files before measuring (requires a configured audio engine to index audio)")
-    args = parser.parse_args()
-    if args.reingest:
-        from hackathon.ingest import run_ingestion
-        run_ingestion()
-    retrieval = HybridRetriever()
+    retrieval = HybridRetriever(build_index())
     rows = [json.loads(line) for line in open("eval/retrieval.jsonl", encoding="utf-8") if line.strip()]
     by_kind = defaultdict(lambda: [0, 0, 0])  # total, top-1, top-5
     for row in rows:

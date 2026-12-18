@@ -1,9 +1,21 @@
+"""Turn DATA_DIR/documents into clause-level chunks, in memory, at start-up.
+
+Text files are parsed every time. Only slow reads (scans, images, audio) are cached, in ingest_cache/, keyed
+by the SHA-256 of the file, so a changed file is always read again. Contact and ID numbers are cut to their
+last four digits before anything is cached. Protected or manager-only files and files that hold passwords
+are never written to the cache.
+
+    python hackathon/ingest.py      refresh the committed cache, waiting out vision rate limits
+"""
 import base64
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -11,7 +23,6 @@ from typing import Any, Dict, List
 
 import fitz  # PyMuPDF
 import openpyxl
-import yaml
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -21,13 +32,56 @@ if _ENV_FILE.exists():
         _key, _sep, _value = _line.strip().partition("=")
         if _sep and _key and not _key.startswith("#"):
             os.environ.setdefault(_key, _value.strip().strip("\"'"))
+from app.guard import mask_id_numbers
 from hackathon.audio import TranscriptionUnavailable, transcribe_path
 
 DATA_ROOT = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA_DIR = DATA_ROOT / "documents" if (DATA_ROOT / "documents").is_dir() else DATA_ROOT
-PARSED_DIR = Path(os.environ.get("PARSED_DIR", ROOT / "parsed_docs"))
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3.8-27b")  # must accept image input
-OUTPUT_JSONL = Path(os.environ.get("CHUNKS_PATH", (DATA_ROOT / "chunks.jsonl") if "DATA_DIR" in os.environ else ROOT / "chunks.jsonl"))
+COMMITTED_CACHE = ROOT / "ingest_cache"
+PARSER_VERSION = "1"  # change it when the parsing or the prompt changes
+IMAGES = {".png", ".jpg", ".jpeg", ".tiff", ".webp"}
+MEDIA = {".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".mov", ".webm"}
+SECRETS: set[str] = set()  # passwords used to open files: held in memory so the output guard can withhold them
+_vision = {"retries": 0, "timeout": 15, "deadline": None}
+
+
+def _cache_dir() -> Path:
+    """A writable cache folder: CACHE_DIR, else ingest_cache/, else the system temp folder."""
+    for folder in (os.environ.get("CACHE_DIR"), COMMITTED_CACHE, Path(tempfile.gettempdir()) / "lanesure_ingest_cache"):
+        if not folder:
+            continue
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            if os.access(folder, os.W_OK):
+                return Path(folder)
+        except OSError:
+            continue
+    return Path(tempfile.mkdtemp(prefix="lanesure_ingest_"))
+
+
+def _cache_key(data: bytes) -> str:
+    return hashlib.sha256(PARSER_VERSION.encode() + b"|" + data).hexdigest()
+
+
+def cache_get(data: bytes) -> str | None:
+    for folder in (COMMITTED_CACHE, _cache_dir()):
+        try:
+            row = json.loads((folder / f"{_cache_key(data)}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if row.get("final") or not os.environ.get("GROQ_API_KEY"):
+            return row["text"]  # a fallback reading is read again once a vision model is available
+    return None
+
+
+def cache_put(data: bytes, name: str, text: str, final: bool) -> None:
+    row = {"source_file": name, "final": final, "text": text}
+    try:
+        (_cache_dir() / f"{_cache_key(data)}.json").write_text(json.dumps(row, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as exc:
+        print(f"  [CACHE] not written for {name}: {type(exc).__name__}")
+
 
 ID_EXTRACT_PATTERN = re.compile(
     r"(?i)(?:clause\s+|section\s+|endorsement\s+)?([A-Z]\d+[A-Z]?(?:\.\d+)*|\d+(?:\.\d+)*|[A-Z]-\d+|Schedule\s+[A-Z])"
@@ -70,6 +124,8 @@ def infer_metadata(file_path: Path, text_preview: str = "") -> Dict[str, Any]:
             meta["doc_type"] = "call_recording"
 
     # Authority & Precedence (Scenarios D1, D3, D7, F2, F4, F6, F7)
+    if "18_customer_letters" in str(file_path).lower():
+        meta["doc_type"] = "customer_letter"
     if "proposed" in combined or "draft" in combined:
         meta["status"] = "proposed_draft"
     if any(k in combined for k in ["competitor", "acme", "shield", "other_insurer", "sahyadri"]):
@@ -194,12 +250,12 @@ def _tesseract_text(image_bytes: bytes) -> str:
         return "[OCR unavailable: set GROQ_API_KEY or install Tesseract]"
 
 
-def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: str) -> str:
-    """Read an image with the vision model; use local Tesseract when there is no
-    key or the call fails (retired model, rate limit, timeout, empty reply)."""
+def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: str) -> tuple[str, bool]:
+    """Read an image with the vision model; use local Tesseract when there is no key or the call
+    fails (retired model, rate limit, timeout, empty reply). Returns (text, read by the vision model)."""
     client = _groq_client()
-    if client is None:
-        return _tesseract_text(image_bytes)
+    if client is None or (_vision["deadline"] and time.monotonic() > _vision["deadline"]):
+        return _tesseract_text(image_bytes), False
     b64 = base64.b64encode(image_bytes).decode("utf-8")
     prompt = (
         f"You are extracting text from an insurance document ({context_hint}). "
@@ -211,7 +267,7 @@ def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: st
     # Reasoning tokens would use up the small per-minute output quota.
     extra = {"reasoning_effort": "none"} if VISION_MODEL.startswith("qwen/") else {}
     try:
-        resp = client.with_options(timeout=30, max_retries=1).chat.completions.create(
+        resp = client.with_options(timeout=_vision["timeout"], max_retries=_vision["retries"]).chat.completions.create(
             model=VISION_MODEL,
             messages=[
                 {
@@ -227,59 +283,65 @@ def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: st
         )
         text = (resp.choices[0].message.content or "").strip()
         if text:
-            return text
+            return text, True
         reason = "empty reply"
     except Exception as exc:
         reason = type(exc).__name__
     print(f"  [OCR] vision call failed for {context_hint} ({reason}); using Tesseract")
-    return _tesseract_text(image_bytes)
+    return _tesseract_text(image_bytes), False
 
 
-def parse_pdf(file_path: Path) -> str:
-    password = None
-    if "23_SIU" in file_path.name:
-        try:
-            raw = (DATA_DIR / "24_IT_Service_Desk_Export_Dec2026.csv").read_bytes()
-            text = raw.decode("latin1", errors="replace")
-            tail = text.split("Password issued to Claims Managers only:", 1)[-1]
-            # The source export is deliberately not UTF-8 and wraps the value
-            # in damaged quote characters, so test only candidate tokens.
-            doc = fitz.open(file_path)
-            for candidate in re.findall(r"[A-Za-z0-9#_-]{6,}", tail):
-                if doc.authenticate(candidate):
-                    password = candidate
-                    break
-        except OSError:
-            pass
+def _holds_passwords(path: Path) -> bool:
+    return path.suffix.lower() in {".csv", ".txt", ".log"} and b"password" in path.read_bytes().lower()
+
+
+def live_files() -> list[Path]:
+    """Every document except the archive: stale and planted copies never decide anything (manual section 2)."""
+    return [p for p in sorted(DATA_DIR.rglob("*")) if p.is_file() and not p.name.startswith(".")
+            and "_archive" not in p.relative_to(DATA_DIR).parts]
+
+
+def _unlock(doc: Any) -> bool:
+    """Try words from LaneSure's own service-desk records. The password is never printed or stored."""
+    for path in live_files():
+        if not _holds_passwords(path):
+            continue
+        for line in path.read_bytes().decode("latin1").splitlines():
+            if "password" not in line.lower():
+                continue
+            for word in re.findall(r"[A-Za-z0-9#@!$%&*_.+-]{6,}", line):
+                for candidate in dict.fromkeys((word, word.strip(".!,"))):
+                    if doc.authenticate(candidate):
+                        SECRETS.add(candidate)
+                        return True
+    return False
+
+
+def _is_full_page_scan(page: Any) -> bool:
+    area = abs(page.rect.width * page.rect.height) or 1
+    return any(abs(fitz.Rect(i["bbox"]).get_area()) >= 0.8 * area for i in page.get_image_info())
+
+
+def parse_pdf(file_path: Path) -> tuple[str, bool, bool, bool]:
+    """Returns (text, read from images, every image read by the vision model, protected)."""
     doc = fitz.open(file_path)
-    if doc.needs_pass and not (password and doc.authenticate(password)):
-        raise PermissionError("protected PDF could not be opened with the authorized local credential")
-    pages_out = []
-
+    protected = bool(doc.needs_pass)
+    if protected and not _unlock(doc):
+        raise PermissionError("protected PDF could not be opened")
+    pages_out, used_ocr, final = [], False, True
     for i, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
-        # Heuristic: if page has < 40 chars of selectable text, it's a scan/image PDF
-        if len(text) < 40 or page.get_images(full=True):
-            pix = page.get_pixmap(dpi=200)
-            ocr_text = call_vlm_on_image_bytes(
-                pix.tobytes("png"), "image/png", f"{file_path.name} page {i} (scanned)"
-            )
-            pages_out.append(f"## Page {i}" + (" [OCR]" if len(text) < 40 else " [image OCR]") + f"\n{text}\n{ocr_text}")
+        scan = _is_full_page_scan(page)
+        if not protected and (len(text) < 40 or page.get_images(full=True)):
+            used_ocr = True
+            ocr, by_model = call_vlm_on_image_bytes(page.get_pixmap(dpi=200).tobytes("png"), "image/png", f"{file_path.name} page {i} (scanned)")
+            final = final and by_model
+            # A scan's hidden text layer is somebody else's OCR and can differ from what the page shows.
+            keep = "" if scan and not ocr.startswith("[OCR unavailable") else text + "\n"
+            pages_out.append(f"## Page {i}" + (" [OCR]" if scan or len(text) < 40 else " [image OCR]") + f"\n{keep}{ocr}")
         else:
             pages_out.append(f"## Page {i}\n{text}")
-
-    return "\n\n".join(pages_out)
-
-
-# ---------------------------------------------------------
-# 5. AUDIO / VIDEO TRANSCRIBER (Whisper, Scenarios D9, E5)
-# ---------------------------------------------------------
-def parse_media_whisper(file_path: Path) -> str:
-    try:
-        result = transcribe_path(file_path)
-        return "\n".join(f"[{s['start']}s - {s['end']}s] {s['text']}" for s in result["segments"])
-    except TranscriptionUnavailable as exc:
-        return f"[Transcription unavailable: {exc}]"
+    return "\n\n".join(pages_out), used_ocr, final, protected
 
 
 # ---------------------------------------------------------
@@ -384,68 +446,67 @@ def chunk_audio_transcript(transcript: str, meta: Dict[str, Any], max_chars: int
 # 7. MAIN ROUTER
 # ---------------------------------------------------------
 
-import json
-from pathlib import Path
-from typing import Any, Dict, List
-import yaml
+def read_document(file_path: Path) -> tuple[str, bool] | None:
+    """Returns (text, sensitive), or None for a file that is not indexed."""
+    ext = file_path.suffix.lower()
+    if _holds_passwords(file_path):
+        return None
+    if ext in {".xlsx", ".xlsm"}:
+        return parse_excel(file_path), False
+    if ext == ".docx":
+        return parse_docx_with_tracked_changes(file_path), False
+    if ext in {".txt", ".md", ".csv", ".json", ".log"}:
+        return file_path.read_text(encoding="utf-8", errors="replace"), False
+    if ext not in {".pdf"} | IMAGES | MEDIA:
+        return None
 
-
-def run_ingestion() -> None:
-    all_chunks: List[Dict[str, Any]] = []
-
-    for file_path in sorted(DATA_DIR.rglob("*")):
-        if not file_path.is_file() or file_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
-            continue
-        if "_archive" in file_path.relative_to(DATA_DIR).parts:
-            continue  # stale and planted copies never decide anything (manual section 2)
-
-        ext = file_path.suffix.lower()
-        print(f"Processing: {file_path.name}")
-
+    data = file_path.read_bytes()
+    cached = cache_get(data)
+    if cached is not None:
+        return cached, False
+    slow = final = True
+    protected = False
+    if ext == ".pdf":
+        text, slow, final, protected = parse_pdf(file_path)
+    elif ext in IMAGES:
+        text, final = call_vlm_on_image_bytes(data, "image/png" if ext == ".png" else "image/jpeg", file_path.name)
+    else:
         try:
-            if ext == ".pdf":
-                content = parse_pdf(file_path)
-            elif ext in {".xlsx", ".xlsm"}:
-                content = parse_excel(file_path)
-            elif ext == ".docx":
-                content = parse_docx_with_tracked_changes(file_path)
-            elif ext in {".png", ".jpg", ".jpeg", ".tiff", ".webp"}:
-                mime = "image/png" if ext == ".png" else "image/jpeg"
-                content = call_vlm_on_image_bytes(file_path.read_bytes(), mime, file_path.name)
-            elif ext in {".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".mov", ".webm"}:
-                content = parse_media_whisper(file_path)
-            elif ext in {".txt", ".md", ".csv", ".json", ".log"}:
-                content = file_path.read_text(encoding="utf-8", errors="replace")
-            else:
-                print(f"  [SKIP] Unsupported extension: {ext}")
+            text = "\n".join(f"[{s['start']}s - {s['end']}s] {s['text']}" for s in transcribe_path(file_path)["segments"])
+        except TranscriptionUnavailable as exc:
+            print(f"  [AUDIO] {file_path.name}: {exc}")
+            return None
+    sensitive = protected or infer_metadata(file_path, text)["min_role"] == "claims_manager"
+    if slow:
+        text = re.sub(r"(?:\[UNREADABLE\]?\s*){3,}", "[UNREADABLE]\n", mask_id_numbers(text))
+        if not sensitive and "[OCR unavailable" not in text:
+            cache_put(data, file_path.name, text, final)
+    return text, sensitive
+
+
+def build_index(wait_for_vision: bool = False) -> List[Dict[str, Any]]:
+    """Parse every live document. At start-up slow vision calls share a 60-second budget, then Tesseract takes over."""
+    if wait_for_vision:
+        _vision.update(retries=8, timeout=60, deadline=None)
+    else:
+        _vision.update(retries=0, timeout=15, deadline=time.monotonic() + 60)
+    chunks: List[Dict[str, Any]] = []
+    for file_path in live_files():
+        try:
+            document = read_document(file_path)
+            if document is None:
                 continue
-
+            content, sensitive = document
             meta = infer_metadata(file_path, content)
-
-            # Save intermediate Markdown with YAML frontmatter for manual audit
-            relative = file_path.relative_to(DATA_DIR)
-            md_path = PARSED_DIR / relative.parent / f"{file_path.stem}.md"
-            md_path.parent.mkdir(parents=True, exist_ok=True)
-            frontmatter = yaml.safe_dump(meta, sort_keys=False)
-            md_path.write_text(f"---\n{frontmatter}---\n\n{content}", encoding="utf-8")
-
-            # Chunk and collect
-            file_chunks = (chunk_audio_transcript(content, meta)
-                           if ext in {".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".mov", ".webm"}
-                           else chunk_by_clause(content, meta))
-            all_chunks.extend(file_chunks)
-
-        except Exception as e:
-            print(f"  [ERROR] Failed on {file_path.name}: {e}")
-
-    with open(OUTPUT_JSONL, "w", encoding="utf-8") as out:
-        for ch in all_chunks:
-            out.write(json.dumps(ch, ensure_ascii=False) + "\n")
-
-    print(f"\nDone! Wrote {len(all_chunks)} chunks to {OUTPUT_JSONL}")
+            if sensitive:
+                meta["min_role"] = "claims_manager"
+            split = chunk_audio_transcript if file_path.suffix.lower() in MEDIA else chunk_by_clause
+            chunks.extend(split(content, meta))
+        except Exception as exc:  # a damaged file must not stop the service
+            print(f"  [SKIPPED] {file_path.name}: {type(exc).__name__}")
+    print(f"Indexed {len(chunks)} chunks from {DATA_DIR}")
+    return chunks
 
 
 if __name__ == "__main__":
-    PARSED_DIR.mkdir(parents=True, exist_ok=True)
-    run_ingestion()
-
+    build_index(wait_for_vision=True)

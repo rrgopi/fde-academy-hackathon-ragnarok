@@ -1,6 +1,18 @@
+# What must not end up in the image. hackathon/*.py and ingest_cache/ are needed at run time.
 .git
 **/.env
 **/__pycache__
 venv
 .venv
 screenshots
+scenarios
+eval
+docs
+tools
+CLAUDE.md
+SCORECARD*.md
+answers.jsonl
+chunks.jsonl
+parsed_docs
+hackathon/*.pdf
+hackathon/*.md

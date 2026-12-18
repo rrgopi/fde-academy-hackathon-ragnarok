@@ -1,16 +1,13 @@
 """Metadata-filtered lexical retrieval with optional local dense retrieval."""
 from __future__ import annotations
 
-import json
 import os
 import re
 from difflib import get_close_matches
-from pathlib import Path
 from typing import Any
 
 from rank_bm25 import BM25Okapi
 
-ROOT = Path(__file__).resolve().parents[1]
 ROLE_HIERARCHY = {"customer": 1, "claims_executive": 2, "claims_manager": 3}
 AUTHORITY = {"endorsement": 1.25, "circular": 1.2, "policy_wording": 1.15,
              "claims_manual": 1.08, "faq": 0.82, "general": 1.0}
@@ -43,19 +40,8 @@ def tokenize(text: str) -> list[str]:
 class HybridRetriever:
     """BM25 by default; set ENABLE_DENSE=1 to add FastEmbed and RRF."""
 
-    def __init__(self, chunks_path: str | Path | None = None, embed_model: str = "BAAI/bge-small-en-v1.5"):
-        self.chunks_path = Path(chunks_path or os.environ.get("CHUNKS_PATH", ROOT / "chunks.jsonl"))
-        self.chunks: list[dict[str, Any]] = []
-        if self.chunks_path.exists():
-            with self.chunks_path.open(encoding="utf-8") as src:
-                for line in src:
-                    if line.strip():
-                        try:
-                            row = json.loads(line)
-                            if row.get("text") and row.get("citation"):
-                                self.chunks.append(row)
-                        except (ValueError, TypeError):
-                            continue
+    def __init__(self, chunks: list[dict[str, Any]], embed_model: str = "BAAI/bge-small-en-v1.5"):
+        self.chunks = [c for c in chunks if c.get("text") and c.get("citation")]
         self.bm25 = BM25Okapi([tokenize(c.get("search_text") or f"{c['citation']} {c['text']}") or [""] for c in self.chunks]) if self.chunks else None
         self.vocabulary = set(token for c in self.chunks for token in tokenize(c.get("search_text") or c["text"]))
         self.embedder = None
