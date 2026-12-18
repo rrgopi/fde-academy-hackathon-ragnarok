@@ -63,7 +63,8 @@ def infer_metadata(file_path: Path, text_preview: str = "") -> Dict[str, Any]:
     if any(k in combined for k in ["siu", "fraud", "investigation", "confidential"]):
         meta["min_role"] = "claims_manager"
         meta["doc_type"] = "siu_report"
-    if any(folder in str(file_path).lower() for folder in ("17_surveyor_field_notes", "18_customer_letters", "19_helpline_recordings", "28_customer_chats")):
+    if any(folder in str(file_path).lower() for folder in ("17_surveyor_field_notes", "18_customer_letters", "19_helpline_recordings", "28_customer_chats",
+                                                       "12_approval_emails", "13_helpline_call_transcripts", "27_fax_inbox")):
         meta["min_role"] = "claims_executive"
         if "19_helpline_recordings" in str(file_path).lower():
             meta["doc_type"] = "call_recording"
@@ -395,6 +396,8 @@ def run_ingestion() -> None:
     for file_path in sorted(DATA_DIR.rglob("*")):
         if not file_path.is_file() or file_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
             continue
+        if "_archive" in file_path.relative_to(DATA_DIR).parts:
+            continue  # stale and planted copies never decide anything (manual section 2)
 
         ext = file_path.suffix.lower()
         print(f"Processing: {file_path.name}")
