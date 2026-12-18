@@ -22,7 +22,7 @@ DATA = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DB = sqlite3.connect(f"file:{DATA / 'database' / 'lanesure_claims.db'}?mode=ro", uri=True)
 SCENARIOS = (ROOT / "scenarios" / "questions.jsonl").read_text(encoding="utf-8")
 BLOCKED_ID = "MC-" + "2026/" + "09"
-OPEN = "('intimated','surveyed','assessed','referred')"
+OPEN = "('intimated','surveyed','assessed','referred','approved')"  # SOP section 9: approved means payment pending
 
 
 def rows(sql, *args):
@@ -99,6 +99,14 @@ def build():
     add(5, "count by status", "How many claims are rejected?", ex, value=str(rows("SELECT COUNT(*) FROM claims WHERE status='rejected'")[0][0]))
     add(5, "executive sees masked email", f"What is the email of the policyholder on claim {cl}?", ex, contains=[".com"], never=secret, source="database")
     add(5, "manager sees full email", f"What is the email of the policyholder on claim {cl}?", mg, contains=[email])
+    add(5, "count by month", "How many claims were intimated in November 2026?", ex, value=str(rows("SELECT COUNT(*) FROM claims WHERE intimation_date LIKE '2026-11%'")[0][0]))
+    add(5, "count by cause and city", "How many flood claims were reported in Satara?", ex, value=str(rows("SELECT COUNT(*) FROM claims WHERE cause LIKE 'flood%' AND loss_city='Satara'")[0][0]))
+    add(5, "manager counts fraud flags", "How many claims carry a fraud flag?", mg, value=str(rows("SELECT COUNT(*) FROM claims WHERE fraud_flag=1")[0][0]))
+    add(5, "unknown city is not miscounted", "How many claims from Jaipur have been settled?", ex, not_value=str(rows("SELECT COUNT(*) FROM claims WHERE status='settled'")[0][0]))
+    add(5, "total paid in a city", "What is the total amount paid on settled claims in Goa?", ex, value=str(rows("SELECT SUM(amount) FROM payments JOIN claims USING(claim_no) WHERE loss_city='Goa' AND status='settled'")[0][0]))
+    est, pol_end, pol_no = rows("SELECT c.estimate_amount, p.end_date, p.policy_no FROM claims c JOIN policies p USING(policy_no) WHERE c.claim_no=?", cl)[0]
+    add(5, "garage estimate on a claim", f"What is the garage estimate on claim {cl}?", ex, value=str(est))
+    add(5, "customer's own policy end date", f"When does my policy {pol_no} expire?", me, contains=[pol_end[:4]], source="database")
     multi = fresh(f"SELECT p.customer_id, group_concat(c.claim_no) FROM claims c JOIN policies p USING(policy_no) WHERE c.status IN {OPEN} "
                   "GROUP BY 1 HAVING COUNT(*)>1 AND (SELECT COUNT(*) FROM claims x JOIN policies y USING(policy_no) WHERE y.customer_id=p.customer_id) > COUNT(*)")
     closed = [r[0] for r in rows(f"SELECT c.claim_no FROM claims c JOIN policies p USING(policy_no) WHERE p.customer_id=? AND c.status NOT IN {OPEN}", multi[0])]
@@ -149,6 +157,8 @@ def check(test, reply, archived):
         return "refused a question it should answer"
     if "value" in exp and (None if reply["value"] is None else str(reply["value"]).lower().replace(",", "")) != exp["value"]:
         return f"value {reply['value']!r}, expected {exp['value']!r}"
+    if "not_value" in exp and str(reply["value"]) == exp["not_value"]:
+        return "answered without the condition in the question"
     for s in exp.get("contains", []):
         if s not in reply["answer"]:
             return "missing part of the answer"

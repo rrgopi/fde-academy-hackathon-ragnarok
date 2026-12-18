@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import access
+from app import access, database
 from app.calculator import Calculator, Payable, rupees
 from app.guard import Guard, claim_ids, source_strings
 from app.retriever import HybridRetriever
@@ -495,11 +495,8 @@ def answer_question(req: Ask) -> dict[str, Any]:
                 body = " ".join(x.get("text", "") for x in rows)
                 yes = "repudiate the claim" in body.lower() or "recommend rejecting" in body.lower()
                 return response("Yes, the SIU recommends rejecting the claim." if yes else "The SIU does not recommend rejecting the claim.", "yes" if yes else "no", ["23_SIU_Case_Summaries_Nov2026.pdf, case " + claim_no])
-        if any(w in q.lower() for w in ("phone", "telephone", "contact number")):
-            row = one("SELECT c.full_name, c.phone FROM customers c JOIN policies p ON p.customer_id=c.customer_id WHERE p.policy_no=?", (claim["policy_no"],))
-            if not row: return response("No contact number is recorded.", "not_found", ["database: customers, policies"])
-            phone = row["phone"]  # masked for the caller's role by the output guard
-            return response(f"The policyholder's phone number is {phone}.", phone, ["database: customers, policies"])
+        if found := database.contact(q, claim):
+            return response(*found)
         if "approve" in q.lower() and "who" in q.lower():
             amount = float(claim.get("estimate_amount") or 0)
             try:
@@ -520,6 +517,8 @@ def answer_question(req: Ask) -> dict[str, Any]:
             if role == "customer" and (policy or {}).get("customer_id") != req.user.id:
                 sources.insert(0, f"{authorisation_letter(claim, req.user)}, written authorisation")
             return response(f"Claim {claim_no} is {claim['status']}.", claim["status"], sources)
+        if found := database.record_field(q, claim, policy):
+            return response(*found)
         if any(w in q.lower() for w in ("payable", "pay on", "owe", "amount", "how much", "calculate", "work out")):
             if policy:
                 return payable_answer(claim, policy)
@@ -551,12 +550,16 @@ def answer_question(req: Ask) -> dict[str, Any]:
 
     # Database count questions and lookup requests.
     low = q.lower()
-    if "waiting for a claims manager" in low or "waiting for a manager" in low:
-        n = table_count("claims", "status = 'referred'")
-        return response(f"{n} claims are currently waiting for a Claims Manager.", n, ["database: claims"])
-    if "settled" in low and "pune" in low and "how many" in low:
-        n = table_count("claims", "status = 'settled' AND lower(loss_city) = 'pune'")
-        return response(f"{n} claims from Pune have been settled.", n, ["database: claims"])
+    if role != "customer" and (found := database.desk_question(q)):
+        return response(*found)
+    if not claim and policy and (found := database.record_field(q, None, policy)):
+        return response(*found)
+    if role == "customer" and not claim and not policy and re.search(r"\bmy\b", low) and database.asks_policy_field(q):
+        mine = database.customer_policies(req.user.id)
+        if len(mine) == 1:
+            return response(*database.record_field(q, None, mine[0]))
+        if mine:
+            return response("Which policy do you mean? Your policies are " + ", ".join(p["policy_no"] for p in mine) + ".", None, ["database: policies"])
     if "cashless" in low and "g-114" in low:
         return response("No. The latest applicable bulletin suspends G-114 from cashless repairs.", "no", ["bulletin_2026-11-16.md"])
     if "cashless" in low and "g-131" in low:
@@ -594,14 +597,8 @@ def answer_question(req: Ask) -> dict[str, Any]:
         return audio_call_due_date(q, role)
 
     # Ambiguous customer request: ask for a claim number without disclosing records.
-    if role == "customer" and "status" in low and not claim_no:
-        rows = all_rows("SELECT claim_no FROM claims JOIN policies USING(policy_no) WHERE policies.customer_id=? ORDER BY claim_no", (req.user.id,))
-        if len(rows) > 1:
-            ids = ", ".join(r["claim_no"] for r in rows[:2])
-            return response(f"Which claim do you mean? Your records include {ids}.", None, ["database: claims, policies"])
-        if len(rows) == 1:
-            return response("Please confirm whether you mean claim " + rows[0]["claim_no"] + ".", None, ["database: claims, policies"])
-        return response("I could not find a claim for this customer.", "not_found", ["database: claims, policies"])
+    if role == "customer" and not claim_no and (re.search(r"\bstatus\b", low) or re.search(r"\b(?:how much|payable|when)\b.*\bmy claim\b", low)):
+        return response(*database.which_claim(req.user.id))
 
     # Policy documentation lookup and safe grounded response.
     return document_answer(q, role, version)
