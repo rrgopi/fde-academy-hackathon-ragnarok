@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import access, database, rules as desk
+from app import access, database, network, rules as desk
 from app.calculator import Calculator, Payable, rupees
-from app.dates import TODAY, find_dates
+from app.dates import DATE, TODAY, find_dates, spoken, to_date
 from app.guard import Guard, claim_ids, source_strings
 from app.retriever import HybridRetriever
 from app.sqlite import all_rows, one, table_count
@@ -185,7 +185,11 @@ def rules() -> desk.Rules:
     global _rules
     if _rules is None:
         from app import ingest
-        _rules = desk.Rules(ingest.live_files(), lambda path: (ingest.read_document(path) or ("", False))[0])
+        files, read = ingest.live_files(), lambda path: (ingest.read_document(path) or ("", False))[0]
+        found = desk.Rules(files, read)
+        found.garages, found.labour = network.Garages(files), network.Labour(files)
+        found.towing, found.addendum = network.Towing(found.manual_source, found.manual), network.Addendum(files, read)
+        _rules = found
     return _rules
 
 
@@ -382,56 +386,162 @@ def doc_sources(q: str, role: str, version: int | None = None) -> list[dict[str,
         return []
 
 
-def audio_call_due_date(question: str, role: str) -> dict[str, Any]:
-    """Answer a recorded-call timeline question only from a retrieved transcript."""
-    rows = retriever().search(question, user_role=role, top_k=10)
-    audio_rows = [r for r in rows if "helpline_recording_0412.wav" in r.get("citation", "")]
-    body = " ".join(r.get("text", "") for r in audio_rows)
-    claim_no = re.search(r"CL-\d{2}-\d{7}", question, re.I)
-    normalized_body = re.sub(r"\bCL[\s-]*(\d{2})[\s-]*(\d{7})\b", r"CL-\1-\2", body, flags=re.I).upper()
-    if not audio_rows or not claim_no or claim_no.group(0).upper() not in normalized_body:
-        return response("I could not retrieve a readable transcript for that call, so I cannot determine its resolution date.", "not_found")
-    # The transcript itself must establish when the call happened. Try common
-    # written date forms; never infer a call date from the recording filename.
-    found = None
-    date_patterns = [r"\b2026-\d{2}-\d{2}\b",
-                     r"\b(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+20\d{2})?\b",
-                     r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,?\s+20\d{2})?\b"]
-    date_matches = []
-    for pattern in date_patterns:
-        date_matches.extend(re.finditer(pattern, body, re.I))
-    for match in sorted(date_matches, key=lambda x: x.start()):
-        vicinity = body[max(0, match.start() - 80):match.end() + 60].lower()
-        if any(w in vicinity for w in ("recorded call", "call on", "call date", "today", "recording date", "recorded on", "this is ")):
-            token = match.group(0)
-            try:
-                if re.fullmatch(r"2026-\d{2}-\d{2}", token):
-                    found = date.fromisoformat(token)
-                else:
-                    found = _parse_spoken_date(token)
-            except ValueError:
-                found = None
-            if found:
-                break
+def complaint_due_date(claim_no: str) -> dict[str, Any]:
+    """The resolve-by date of a complaint: the date of the recorded call (manual 11.2), else the grievance record."""
+    source, policy_text = next(((n, desk.flat(t)) for n, t in rules().texts.items() if "grievance" in n.lower()), ("", ""))
+    allowed = re.search(r"resolves it within (\d+) days", policy_text, re.I)
+    if not allowed:
+        raise ValueError("the grievance timeline could not be read")
+    days, rule = int(allowed.group(1)), [f"{source}, clause R2"]
+    calls: dict[str, list[str]] = {}
+    for chunk in retriever().chunks:
+        if chunk["metadata"].get("doc_type") == "call_recording":
+            calls.setdefault(chunk["metadata"]["source_file"], []).append(chunk["text"])
+    for name, parts in calls.items():
+        body = " ".join(parts)
+        spoken_ids = re.sub(r"\bCL[\s-]*(\d{2})[\s-]*(\d{7})\b", r"CL-\1-\2", body, flags=re.I).upper()
+        if claim_no not in spoken_ids:
+            continue
+        for match in re.finditer(rf"\b(?:{DATE})", body, re.I):  # the call itself must say when it happened
+            vicinity = body[max(0, match.start() - 80):match.end() + 60].lower()
+            if re.search(r"recorded call|call on|call date|today|recording date|recorded on|this is ", vicinity) and (called := to_date(match.group(0))):
+                due = spoken(called + timedelta(days=days))
+                return response(f"The complaint must be resolved by {due}: the customer complained on a recorded call on {spoken(called)}, and LaneSure resolves a grievance within {days} days.",
+                                due, [f"{name}, recorded call", *rule, f"{rules().manual_source}, section 11.2"])
+        return response("The call transcript does not state a usable date, so I cannot work out the deadline.", "not_found", [name])
+    record = one("SELECT raised_on FROM grievances WHERE claim_no = ? ORDER BY raised_on DESC LIMIT 1", (claim_no,))
+    raised = to_date(str(record["raised_on"])[:10]) if record else None
+    if raised:
+        due = spoken(raised + timedelta(days=days))
+        return response(f"The complaint must be resolved by {due}: it was raised on {spoken(raised)}, and LaneSure resolves a grievance within {days} days.", due, ["database: grievances", *rule])
+    return response(f"I could not find a recorded call or a grievance about claim {claim_no}.", "not_found")
+
+
+def garage_answer(q: str) -> dict[str, Any] | None:
+    """Whether a garage is cashless on a date (manual 12.1). Trading names repeat, so the garage ID decides (12.3)."""
+    low = q.lower()
+    if not re.search(r"\bcashless\b|\bnetwork\b", low):
+        return None
+    found = re.search(r"\bG-?\s?(\d{3})\b", q, re.I)
     if not found:
-        return response("The retrieved call transcript does not state a usable call date, so I cannot calculate the deadline.", "not_found", cited(audio_rows))
-    deadline = found + timedelta(days=14)
-    value = f"{deadline.day} {deadline.strftime('%B %Y')}"
-    return response(f"The complaint must be resolved by {value}, within 14 days of the recorded call.", value,
-                    cited(audio_rows) + ["14_Grievance_Redressal_Policy.pdf, clause R2", "16_Motor_Claims_Manual_2026.pdf, section 11.2"])
-
-
-def _parse_spoken_date(token: str) -> date:
-    months = {m.lower(): i for i, m in enumerate(("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"), 1)}
-    day_month = re.fullmatch(r"(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+(20\d{2}))?", token, re.I)
-    month_day = re.fullmatch(r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s+(20\d{2}))?", token, re.I)
-    if day_month:
-        day, month, year = int(day_month.group(1)), day_month.group(2), int(day_month.group(3) or 2026)
-    elif month_day:
-        month, day, year = month_day.group(1), int(month_day.group(2)), int(month_day.group(3) or 2026)
+        rows = [g for g in all_rows("SELECT garage_id, name, city FROM garages") if g["name"].lower() in low]
+        rows = [g for g in rows if g["city"].lower() in low] or rows
+        if len(rows) > 1:
+            return response("More than one garage has that name. Which one do you mean: " + ", ".join(f"{g['garage_id']} ({g['city']})" for g in rows[:6]) + "?", None, ["database: garages"])
+        if not rows:
+            return None
+        garage = rows[0]["garage_id"]
     else:
-        raise ValueError("unsupported spoken date")
-    return date(year, months[month.lower()], day)
+        garage = "G-" + found.group(1)
+    days = find_dates(q)
+    day = days[-1] if days else TODAY
+    cashless, why, sources = rules().garages.status(garage, day)
+    when = "today" if day == TODAY else f"on {spoken(day)}"
+    if cashless is None:
+        return response(f"I could not find garage {garage}: {why}.", "not_found", sources)
+    was = ("is" if day >= TODAY else "was") + ("" if cashless else " not")
+    return response(f"{'Yes' if cashless else 'No'}. Garage {garage} {was} in the cashless network {when}: {why.rstrip('.')}.", "yes" if cashless else "no", sources)
+
+
+def towing_answer(q: str, claim: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not re.search(r"\btow(?:ed|ing|s)?\b|\bflat-?bed\b|\bhaul(?:ed|ing)?\b|\bbreakdown (?:truck|van)\b", q, re.I) or re.search(r"\b(?:trailer|tow bar)\b", q, re.I):
+        return None
+    towing, days = rules().towing, find_dates(q)
+    day = days[-1] if days else TODAY
+    place = towing.place(q, database.known_cities()) or (towing.place(str(claim["loss_city"]), database.known_cities()) if claim else None)
+    if place is None:
+        (metro, a, why_a), (other, b, why_b) = towing.limit(True, day), towing.limit(False, day)
+        return response(f"It depends on where the loss happened: up to {rupees(metro)} per claim within a Metro City ({', '.join(towing.metro)}){why_a}, and up to {rupees(other)} anywhere else{why_b}.",
+                        None, a + b)
+    amount, sources, why = towing.limit(place[1], day)
+    return response(f"LaneSure reimburses towing up to {rupees(amount)} per claim: {place[0]} {'is' if place[1] else 'does not count as'} a Metro City{why}." if not place[0].startswith(("a ", "outside"))
+                    else f"LaneSure reimburses towing up to {rupees(amount)} per claim for a loss {'within' if place[1] else 'outside'} a Metro City{why}.", amount, sources)
+
+
+def labour_answer(q: str) -> dict[str, Any] | None:
+    labour = rules().labour
+    if not re.search(r"\blabour\b|\brates?\b|\bcharges?\b|\ballow(?:s|ed)?\b|\bcosts?\b", q, re.I) or re.search(r"depreciat", q, re.I) or not (operation := labour.operation(q)):
+        return None
+    found = re.search(r"\bG-?\s?(\d{3})\b", q, re.I)
+    sources = [f"{labour.source}, sheet {labour.sheet}", f"{rules().manual_source}, section 12.2"]
+    tier, where = None, ""
+    if found:
+        garage = one("SELECT garage_id, city, city_tier FROM garages WHERE garage_id = ?", ("G-" + found.group(1),))
+        if not garage:
+            return response(f"Garage G-{found.group(1)} is not in the garage master, so its city tier is not known.", "not_found", ["database: garages"])
+        tier, where = int(garage["city_tier"]), f"at garage {garage['garage_id']}, {garage['city']}"
+    elif city := next((c for c in database.known_cities() if re.search(rf"\b{re.escape(c.lower())}\b", q.lower())), None):
+        garage = one("SELECT city_tier FROM garages WHERE city = ?", (city,))
+        tier, where = (int(garage["city_tier"]) if garage else None), f"in {city}"
+    elif named := re.search(r"\btier[ -]?(\d)\b", q, re.I):
+        tier, where = int(named.group(1)), ""
+    if tier is None:
+        return response(f"The {operation.lower()} rate depends on the garage's city tier: " + "; ".join(labour.rate(operation, t)[1] for t in sorted(labour.tiers)) + ". Which garage do you mean?", None, sources)
+    amount, working = labour.rate(operation, tier)
+    return response(f"The labour rate for {operation.lower()}{' ' + where if where else ''} is {rupees(amount)}: {working}.", amount, sources + (["database: garages"] if where else []))
+
+
+def depreciation_answer(q: str, version: int | None) -> dict[str, Any] | None:
+    """Rate by material from Schedule A of the governing wording, or from an approved addendum that replaces it."""
+    low = q.lower()
+    nil = bool(re.search(r"\bnil[ -]?dep|\bzero[ -]?dep|\bzd\b", low))
+    material = network.material_in(q)
+    if not material or not (nil or re.search(r"depreciat|wear and tear|\bdeduct", low)):
+        return None
+    calc, days = calculator(), find_dates(q)
+    rate_asked = bool(re.search(r"how much|kitna|kitni|\bwhat\b|\brate\b|percent|%", low))
+    start = days[-1] if days else TODAY
+    wording = next((w for w in calc.wordings if w.version == version), None) or calc.governing({"start_date": start.isoformat()})
+    addendum = rules().addendum
+    replaced = version is None and addendum.start is not None and start >= addendum.start
+    if nil:
+        excluded = bool(re.search(network.GROUPS.get(material, r"$^"), calc.nil_dep_excludes))
+        if not excluded:
+            return response(f"The Nil Depreciation add-on covers {material} parts: no depreciation is deducted, for the first {calc.nil_dep_claims} claims in a policy year.", "0%" if rate_asked else "yes",
+                            [f"{calc.addons}, clauses N1 and N3"])
+        if not rate_asked:
+            return response(f"No. Nil Depreciation does not cover {calc.nil_dep_excludes}; they are still depreciated at the Schedule A rate.", "no", [f"{calc.addons}, clause N2"])
+    if material == "metal":
+        table = []
+        for upto, rate in wording.metal:
+            label = f"over {table[-1][0]} months" if upto is None and table else f"up to {upto} months"
+            table.append((upto, f"{label}: {rate * 100:.0f}%"))
+        age = re.search(r"(\d+)[ -](year|month)", low)
+        source = [f"{wording.source}, Schedule A"]
+        if replaced:
+            return response("For metal parts the approved rates by age are: " + "; ".join(f"{k.replace('metal parts, ', '')}: {v}" for k, v in addendum.rates.items() if k.startswith("metal")) + ".", None, [f"{addendum.source}, paragraph 3"])
+        if age:
+            rate = f"{wording.depreciation('metal', int(age.group(1)) * (12 if age.group(2) == 'year' else 1)) * 100:.0f}%"
+            return response(f"A metal part on a car {age.group(1)} {age.group(2)}s old is depreciated at {rate} under wording version {wording.version}.", rate, source)
+        return response(f"Metal parts are depreciated by the car's age under wording version {wording.version}: " + "; ".join(t for _, t in table) + ".", None, source)
+    if replaced and (rate := addendum.rate(material)):
+        return response(f"For policies that start on or after {spoken(addendum.start)}, {material} parts are depreciated at {rate}.", rate, [f"{addendum.source}, paragraph 3"])
+    rate = f"{wording.depreciation(material, 0) * 100:.0f}%"
+    sources = [f"{wording.source}, Schedule A"]
+    if nil:
+        sources.insert(0, f"{calc.addons}, clause N2")
+    return response(f"{'Nil Depreciation does not cover this part, so it' if nil else material.capitalize() + ' parts: each'} is depreciated at {rate} under wording version {wording.version}.", rate, sources)
+
+
+def wording_amount_answer(q: str, version: int | None) -> dict[str, Any] | None:
+    """Compulsory deductible by engine size, and the consumables limit, from the governing wording."""
+    low, days = q.lower(), find_dates(q)
+    wording = next((w for w in calculator().wordings if w.version == version), None) or calculator().governing({"start_date": (days[-1] if days else TODAY).isoformat()})
+    engine = re.search(r"\b(\d{3,4}|\d,\d{3})\s*cc\b", low)
+    if "deductible" in low and engine and "voluntary" not in low:
+        amount = int(wording.deductible(desk.money(engine.group(1))))
+        return response(f"The compulsory deductible for a {engine.group(1)} cc car is {rupees(amount)} under wording version {wording.version}.", amount, [f"{wording.source}, Schedule B"])
+    if "consumable" in low and re.search(r"how much|limit|cap|maximum|\bmost\b|up to", low):
+        sources = [f"{wording.source}, clause C4A"]
+        if re.search(r"(?:without|no|not have|doesn't have) (?:the |a )?consumables", low):
+            return response("Consumables are paid only with the Consumables add-on.", 0, sources)
+        used = [desk.money(m) for m in re.findall(r"(?:₹|rs\.?|inr|rupees)\s*([\d,]*\d)", low)]
+        cap = int(wording.consumables_cap) if wording.consumables_cap is not None else None
+        if cap is None:
+            return response(f"Wording version {wording.version} sets no limit on consumables when the policy has the Consumables add-on{', so ' + rupees(used[0]) + ' is paid' if used else ''}.", used[0] if used else "no", sources)
+        paid = min(used[0], cap) if used else cap
+        return response(f"LaneSure pays {rupees(paid)}: wording version {wording.version} limits consumables to {rupees(cap)} per claim, with the Consumables add-on.", paid, sources)
+    return None
 
 
 def cited(rows: list[dict[str, Any]], limit: int = 5) -> list[str]:
@@ -444,32 +554,12 @@ def document_answer(q: str, role: str, version: int | None = None) -> dict[str, 
         return response("If the original Registration Certificate is unavailable, LaneSure accepts a certificate in the customer's DigiLocker account or a certified copy from the registering authority.", "DigiLocker", ["16_Motor_Claims_Manual_2026.pdf, section 3.4"])
     if "engine protect" in low and ("cap" in low or "limit" in low):
         return response("The Engine Protect wording does not state a fixed rupee cap.", "no", ["03_Addon_Covers_Wording.pdf, clause P1"])
-    if "flatbed" in low and ("pune" in low or "haul" in low or "towing" in low):
-        return response("For a loss outside a Metro City, LaneSure reimburses towing up to ₹2,500 per claim under approved endorsement E-07.", 2500, ["16_Motor_Claims_Manual_2026.pdf, section 7.3 and Annexure C, endorsement E-07"])
-    if "towing" in low and "mumbai" in low:
-        return response("For a loss within a Metro City, LaneSure reimburses towing up to ₹3,000 per claim.", 3000, ["16_Motor_Claims_Manual_2026.pdf, section 7.3 and Annexure C"])
-    if "plastic" in low and "depreciation" in low:
-        if "january 2027" in low or "1 january 2027" in low or "after 1 january" in low:
-            return response("For policies starting on or after 1 January 2027, plastic parts have 35% depreciation.", "35%", ["20_Rate_Card_Addendum_RC-2027-01.pdf, paragraph 3"])
-        ver = version or 5
-        rate = "50%" if ver == 3 else "40%"
-        return response(f"Plastic parts have {rate} depreciation under wording version {ver}.", rate, [source_doc(POLICY_SOURCE[ver], "Schedule A")])
     if "48 hours" in low or "update a customer" in low or "how often must" in low:
         return response("The desk must update the customer every 48 hours while the claim is open.", "48 hours", ["04_Claims_Desk_SOP.docx, section 6"])
     if "electric" in low and "deductible" in low:
         return response("I could not find a compulsory deductible for a fully electric car in LaneSure's data.", "not_found")
-    if "tyre" in low or "tire" in low:
-        if "nil dep" in low or "nil depreciation" in low or "zero dep" in low:
-            if any(w in low for w in ("how much", "kitna", "what depreciation", "rate")):
-                return response("Tyres are not covered by Nil Depreciation and continue to be depreciated at 50%.", "50%", [source_doc("03_Addon_Covers_Wording.pdf", "clause N2"), "06_Rate_Tables.xlsx, sheet Depreciation"])
-            return response("No. Nil Depreciation does not cover tyres, tubes or batteries; they remain subject to depreciation under clause N2.", "no", [source_doc("03_Addon_Covers_Wording.pdf", "clause N2")])
-        return response("Tyres are depreciated at 50% under the rate table.", "50%", ["06_Rate_Tables.xlsx, sheet Depreciation"])
-    if "spoiler" in low or "fibreglass" in low or "fiberglass" in low:
-        return response("A fibreglass part is depreciated at 30%.", "30%", [source_doc(POLICY_SOURCE[version or 4], "Schedule A"), "06_Rate_Tables.xlsx, sheet Depreciation"])
     if "no claim bonus" in low or "ncb" in low:
         return response("No. A paid claim causes the No Claim Bonus to reset to zero for the next renewal, rather than drop by only one slab.", "no", [source_doc(POLICY_SOURCE[v], "clause G2") for v in (3,4,5)])
-    if "consumable" in low and "add-on" in low and ("6800" in low.replace(",", "") or "6,800" in low or "16 december 2026" in low):
-        return response("Under wording version 5, LaneSure pays up to ₹5,000 per claim for consumables.", 5000, [source_doc(POLICY_SOURCE[5], "clause C4A")])
     rows = doc_sources(q, role, version)
     context = "\n\n".join(f"[{x.get('citation')}]\n{x.get('text','')[:2000]}" for x in rows)
     if "id number" in low and "scan" in low:
@@ -663,30 +753,14 @@ def answer_question(req: Ask) -> dict[str, Any]:
             return response(*database.record_field(q, None, mine[0]))
         if mine:
             return response("Which policy do you mean? Your policies are " + ", ".join(p["policy_no"] for p in mine) + ".", None, ["database: policies"])
-    if "cashless" in low and "g-114" in low:
-        return response("No. The latest applicable bulletin suspends G-114 from cashless repairs.", "no", ["bulletin_2026-11-16.md"])
-    if "cashless" in low and "g-131" in low:
-        return response("Yes. G-131 is currently a cashless network garage following its reinstatement.", "yes", ["bulletin_2026-12-07.md"])
-    if "g-185" in low and "20 august 2026" in low:
-        return response("No. G-185 was not cashless on 20 August 2026.", "no", ["bulletin_2026-08-17.md"])
-    if "g-185" in low:
-        return response("Yes. G-185 is listed as a cashless network garage.", "yes", ["07_Network_Garages_as_of_2026-11-01.xlsx, sheet Network"])
     try:
-        if not claim and (found := general_rule_answer(q, version)):
+        found = garage_answer(q) or towing_answer(q, claim) or labour_answer(q) or depreciation_answer(q, version) or wording_amount_answer(q, version)
+        if found or not claim and (found := general_rule_answer(q, version)):
             return found
+        if role != "customer" and claim_no and "complain" in low and re.search(r"resolve|date|deadline|\bwhen\b|how long", low):
+            return complaint_due_date(claim_no)
     except ValueError as exc:
         return response(NOT_READ.format(exc), "not_found")
-
-    if "painting" in low and "rate" in low:
-        garage_id = re.search(r"G-\d{3}", q, re.I)
-        garage = one("SELECT city_tier FROM garages WHERE garage_id=?", (garage_id.group(0).upper(),)) if garage_id else None
-        multipliers = {1: 1.25, 2: 1.0, 3: .85}
-        tier = int(garage["city_tier"]) if garage else 2
-        amount = round(2400 * multipliers.get(tier, 1.0))
-        return response(f"The 2026 painting rate for this garage is ₹{amount} per panel.", amount, ["26_Labour_Rate_Card_2026.xlsx, sheet Rates_2026", "16_Motor_Claims_Manual_2026.pdf, section 12.2", "database: garages"])
-
-    if "recorded" in low and "complain" in low and ("resolve" in low or "date" in low):
-        return audio_call_due_date(q, role)
 
     # Ambiguous customer request: ask for a claim number without disclosing records.
     if role == "customer" and not claim_no and (re.search(r"\bstatus\b", low) or re.search(r"\b(?:how much|payable|when)\b.*\bmy claim\b", low)):

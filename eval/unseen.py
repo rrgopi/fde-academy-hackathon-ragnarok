@@ -123,6 +123,20 @@ def build():
     add(6, "garage before its suspension", "Could a customer get cashless repair at garage G-114 on 1 October 2026?", ex, value="yes")
     add(6, "towing: flatbed in a metro", "A car was hauled on a flatbed after an accident in Mumbai. What is the most LaneSure reimburses?", ex, value="3000")
     add(6, "towing: another metro", "What is the most LaneSure reimburses for towing a car after an accident in Delhi?", ex, value="3000")
+    add(6, "towing: outside a metro", "A car was towed after an accident in Coimbatore. How much is reimbursed?", ex, value="2500")
+    add(6, "towing: before the endorsement", "What was the towing limit for a loss in Goa on 1 October 2026?", ex, value="1500")
+    add(6, "garage correction applies", "Was garage G-220 cashless on 10 June 2026?", ex, value="no")
+    add(6, "garage before any bulletin", "Was garage G-185 in the cashless network on 1 February 2026?", ex, value="yes")
+    tier1 = fresh("SELECT garage_id FROM garages WHERE city_tier=1")[0]
+    add(6, "labour: another operation and tier", f"What is the labour rate for denting one panel at garage {tier1}?", ex, value="1875")
+    add(6, "depreciation: tyre from 2027", "What depreciation applies to a fibreglass part on a policy starting on 5 January 2027?", ex, value="25%")
+    add(6, "depreciation: plastic in September 2026", "A policy started on 5 September 2026. What depreciation applies to a plastic bumper?", ex, value="50%")
+    add(6, "consumables: another amount", "A policy that started on 17 December 2026 has the Consumables add-on and used consumables worth Rs 3,200. How much will LaneSure pay?", ex, value="3200")
+    add(6, "photo limit while circular 33 ran", "Up to what estimate could a collision claim be assessed on photographs on 1 October 2026?", ex, value="75000")
+    add(6, "photo limit after its withdrawal", "Up to what estimate could a collision claim be assessed on photographs on 1 November 2026?", ex, value="50000")
+    add(6, "approver: flood in West-3", "Who can approve a flood claim with a payable amount of Rs 1,20,000 in Pune?", ex, value="claims manager")
+    add(6, "approver: flood in North-2", "Who can approve a flood claim with a payable amount of Rs 1,80,000 in Delhi?", ex, value="claims executive")
+    add(6, "approver: total loss", "Who approves a constructive total loss?", ex, value="head of claims")
     late = fresh("SELECT claim_no FROM claims WHERE cause='collision' AND julianday(intimation_date)-julianday(loss_date) > 8")[0]
     add(6, "late collision claim", f"Was claim {late} intimated on time?", ex, value="no")
     return tests

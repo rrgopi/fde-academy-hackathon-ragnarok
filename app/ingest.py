@@ -114,7 +114,8 @@ def infer_metadata(file_path: Path, text_preview: str = "") -> Dict[str, Any]:
     }
 
     # Security / Role gating (Scenario E7: Protected SIU file)
-    if any(k in combined for k in ["siu", "fraud", "investigation", "confidential"]):
+    # Circulars and bulletins go to the whole desk, even when they mention fraud checks.
+    if not re.search(r"circular|bulletin", name_lower) and any(k in combined for k in ["siu", "fraud", "investigation", "confidential"]):
         meta["min_role"] = "claims_manager"
         meta["doc_type"] = "siu_report"
     if any(folder in str(file_path).lower() for folder in ("17_surveyor_field_notes", "18_customer_letters", "19_helpline_recordings", "28_customer_chats",
