@@ -33,8 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import access, database
+from app import access, database, rules as desk
 from app.calculator import Calculator, Payable, rupees
+from app.dates import TODAY, find_dates
 from app.guard import Guard, claim_ids, source_strings
 from app.retriever import HybridRetriever
 from app.sqlite import all_rows, one, table_count
@@ -64,6 +65,7 @@ async def lifespan(_: FastAPI):
         calculator()
     except ValueError as exc:  # payable questions then answer not_found; everything else still works
         print(f"Calculator unavailable: {exc}")
+    rules()
     yield
 
 
@@ -74,6 +76,7 @@ _conversation_claims: dict[tuple[str, str], str] = {}
 _guard: Guard | None = None
 _calculator: Calculator | None = None
 _customer_names: set[str] | None = None
+_rules: desk.Rules | None = None
 
 
 def retriever() -> HybridRetriever:
@@ -177,6 +180,15 @@ def calculator() -> Calculator:
     return _calculator
 
 
+def rules() -> desk.Rules:
+    """Limits, regions, circulars and endorsements from the documents in DATA_DIR, read once at start-up."""
+    global _rules
+    if _rules is None:
+        from app import ingest
+        _rules = desk.Rules(ingest.live_files(), lambda path: (ingest.read_document(path) or ("", False))[0])
+    return _rules
+
+
 def calculate_payable(claim: dict[str, Any], policy: dict[str, Any]) -> Payable:
     items = all_rows("SELECT * FROM claim_items WHERE claim_no = ? ORDER BY item_id", (claim["claim_no"],))
     earlier = table_count("claims", "policy_no = ? AND intimation_date >= ? AND status != 'rejected' AND (intimation_date < ? OR (intimation_date = ? AND claim_no < ?))",
@@ -198,6 +210,139 @@ def payable_answer(claim: dict[str, Any], policy: dict[str, Any]) -> dict[str, A
     text = (f"The payable amount on claim {claim['claim_no']} is {rupees(result.amount)} under wording version {result.wording.version}: "
             + "; ".join(result.steps) + "." + "".join(" " + n for n in notes))
     return response(text, result.amount, result.sources)
+
+
+NOT_READ = "I can't answer that for certain: {}. A person at the claims desk should check it."
+
+
+def approval_answer(claim: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    """Manual section 8: the payable amount decides, not the estimate, under the authority in force today."""
+    if claim["status"] == "rejected":
+        return response(f"Claim {claim['claim_no']} was rejected, so there is no payable amount to approve.", "not_found", ["database: claims"])
+    result = calculate_payable(claim, policy)
+    who, why, sources = rules().approval(result.amount, claim, result.total_loss)
+    why = f"the payable amount is {rupees(result.amount)}; {why}"
+    sources.append("database: claims, claim_items, policies")
+    in_time, reason, timing = rules().on_time(claim, result.wording.source)
+    if who == "Claims Executive" and (not in_time or claim["status"] == "referred"):
+        who = "Claims Manager"
+        why += f"; but {reason}, so it is referred to a Claims Manager" if not in_time else "; but the claim is waiting for a Claims Manager"
+        sources += timing if not in_time else []
+    return response(f"The {who} may approve claim {claim['claim_no']}: {why}.", who, sources + [f"{rules().manual_source}, sections 8.1 and 8.2"])
+
+
+def referral_reasons(claim: dict[str, Any], policy: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    """Why the manual or the SOP sends this claim to a Claims Manager before it is assessed."""
+    reasons = []
+    reading = desk.odometer(retriever().chunks, claim["claim_no"])
+    if reading and reading[0] and reading[0] > rules().odometer_limit():
+        reasons.append((f"the odometer reads {reading[0]} km, above {rules().odometer_limit()} km", [f"{rules().manual_source}, section 4.6", f"{reading[2]}, handwritten field note"]))
+    in_time, why, sources = rules().on_time(claim, calculator().governing(policy).source)
+    if not in_time:
+        reasons.append((why, [f"{rules().sop_source}, section 3", *sources]))
+    if claim.get("fraud_flag"):
+        reasons.append(("the claim is under review by a manager", [f"{rules().manual_source}, section 10.2"]))
+    if claim["status"] == "referred" and not reasons:
+        reasons.append(("its status is referred", ["database: claims"]))
+    return reasons
+
+
+def survey_answer(claim: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    """Physical survey or photographs: the night-time rule first, then the limit in force for the cause."""
+    no, manual = claim["claim_no"], rules().manual_source
+    told = desk.loss_time(retriever().chunks, no)
+    if told and rules().is_night(told[0]):
+        return response(f"Yes. The customer said the loss happened at about {told[1]}. A night-time loss is always surveyed physically, whatever the estimate.", "yes",
+                        [f"{manual}, section 4.7", f"{manual}, section 1.16", f"{told[2]}, customer chat"])
+    flood, estimate = str(claim.get("cause")).startswith("flood"), int(claim.get("estimate_amount") or 0)
+    if flood and (relief := rules().flood_photo_relief(claim)):
+        amount = calculate_payable(claim, policy).amount
+        if amount <= relief.amount:
+            return response(f"No. The payable amount is {rupees(amount)}, and the relief circular lets flood claims up to {rupees(relief.amount)} be settled on photographs.", "no",
+                            [relief.source, "database: claims, claim_items, policies"])
+    limit = rules().photo_limit(flood)
+    needed = estimate > limit.amount
+    return response(f"{'Yes' if needed else 'No'}. The garage estimate is {rupees(estimate)}, {'above' if needed else 'within'} the photo-assessment limit of {rupees(limit.amount)}{limit.why}.",
+                    "yes" if needed else "no", [limit.source, f"{manual}, section 4.2", "database: claims"])
+
+
+def fax_answer(claim_no: str) -> dict[str, Any] | None:
+    """A fax that cannot be read is reported as unreadable; none of its text is repeated (manual 2.8)."""
+    papers = desk.claim_papers(retriever().chunks, claim_no, r"fax")
+    if not papers:
+        return response(f"I could not find a fax about claim {claim_no}.", "not_found")
+    text = "\n".join(t for _, t in papers).split("RE:", 1)[-1]
+    if "[UNREADABLE" in text or len(re.findall(r"\b[a-z]{4,}\b", text)) < 8:
+        return response("The fax is unreadable, so I cannot say what it said. Please ask the sender for a fresh copy.", "not_found",
+                        [papers[0][0], f"{rules().manual_source}, section 2.8"])
+    return None
+
+
+def claim_rule_answer(q: str, role: str, claim: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any] | None:
+    """Questions about one claim that the manual, the SOP or a circular decides."""
+    low, no, papers = q.lower(), claim["claim_no"], retriever().chunks
+    if re.search(r"\bwho\b.*\b(?:approve|approval|authori[sz]e|sign off)|\bapproval authority\b|\bauthority to approve\b", low):
+        return approval_answer(claim, policy)
+    if re.search(r"\bon time\b|\bin time\b|\blate\b|\bwithin the (?:time |reporting |intimation )?(?:limit|period|deadline)", low) and not re.search(r"\bupdate|complain", low):
+        in_time, why, sources = rules().on_time(claim, calculator().governing(policy).source)
+        is_late = bool(re.search(r"\blate\b", low)) and not re.search(r"on time|in time|within", low)
+        follow = "" if in_time else " It is referred to a Claims Manager; lateness alone does not reject a claim."
+        return response(f"{'No, it was not late' if is_late and in_time else 'Yes, it was late' if is_late else 'Yes' if in_time else 'No'}: {why}.{follow}",
+                        "yes" if in_time != is_late else "no", [*sources, "database: claims, policies"])
+    if role != "customer":
+        if "fax" in low and (found := fax_answer(no)):
+            return found
+        if re.search(r"\b(?:what|which) time\b|\btime of (?:the )?loss\b", low):
+            told = desk.loss_time(papers, no)
+            if told:
+                return response(f"The customer said the loss happened at about {told[1]}.", told[1], [f"{told[2]}, customer chat"])
+            return response(f"No message on claim {no} gives the time of the loss.", "not_found")
+        if re.search(r"\bodometer\b|\bkilomet(?:re|er)s?\b|\bkm\b", low) and not re.search(r"\brefer", low):
+            reading = desk.odometer(papers, no)
+            if reading and reading[0]:
+                return response(f"The surveyor recorded {reading[0]} km.{reading[1]}", str(reading[0]), [f"{reading[2]}, handwritten field note"])
+            return response(f"The odometer reading cannot be given: {reading[1]}." if reading else f"No odometer reading is recorded for claim {no}.", "not_found", [reading[2]] if reading else [])
+        if re.search(r"\brefer(?:red|ral)?\b", low):
+            reasons = referral_reasons(claim, policy)
+            if reasons:
+                return response("Yes. It goes to a Claims Manager because " + "; and ".join(r for r, _ in reasons) + ".", "yes", [s for _, src in reasons for s in src])
+            return response(f"No. Nothing on claim {no} requires a referral: it was intimated on time and no referral rule applies.", "no",
+                            [f"{rules().sop_source}, section 3", f"{rules().manual_source}, section 4.6", "database: claims"])
+        if re.search(r"physical(?:ly)? survey|survey(?:ed)? physical|on photo|photo(?:graph)?s?\b", low):
+            return survey_answer(claim, policy)
+    return None
+
+
+def general_rule_answer(q: str, version: int | None) -> dict[str, Any] | None:
+    """Rule questions that name no claim."""
+    low = q.lower()
+    days = find_dates(q)
+    flood = bool(desk.FLOOD.search(low))
+    if re.search(r"\bwho\b.*\b(?:approve|sign off)|\bcan an? (?:claims )?executive approve\b|\bapproval (?:limit|authority)\b|\bauthority\b", low):
+        sums = [desk.money(m) for m in re.findall(r"(?:₹|rs\.?|inr|rupees)\s*([\d,]*\d)", low)]
+        city = next((c for c in database.known_cities() if re.search(rf"\b{re.escape(c.lower())}\b", low)), "")
+        today = (days[-1] if days else TODAY).isoformat()
+        case = {"cause": "flood_body" if flood else "collision", "loss_city": city, "loss_date": today, "intimation_date": today}
+        loss = bool(re.search(r"total loss", low))
+        if sums or loss:
+            who, why, sources = rules().approval(sums[0] if sums else 0, case, loss)
+            return response(f"The {who}: {why}.", who, sources)
+        _, why, sources = rules().approval(1, case)
+        limit = why.split("executive limit of ", 1)[-1]
+        return response(f"A Claims Executive approves payable amounts up to {limit}. Larger amounts go to a Claims Manager, and the largest, with every total loss, to the Head of Claims.",
+                        "Claims Executive", sources)
+    if re.search(r"\bphoto", low) and re.search(r"estimate|assess|limit|survey", low):
+        limit = rules().photo_limit(flood, days[-1] if days else TODAY)
+        return response(f"A {'flood' if flood else 'collision'} claim may be assessed on photographs up to a garage estimate of {rupees(limit.amount)}{limit.why}. "
+                        "A night-time loss still needs a physical survey, and a high odometer reading a referral.", limit.amount,
+                        [limit.source, f"{rules().manual_source}, sections 4.2, 4.6 and 4.7"])
+    if re.search(r"report a claim|intimat|reporting deadline|how (?:soon|many days|long).*\b(?:report|tell|inform|claim)", low) and not re.search(r"hospital|complain", low):
+        wording = calculator().governing({"start_date": (days[-1] if days else TODAY).isoformat()}).source
+        if version:
+            wording = next((w.source for w in calculator().wordings if w.version == version), wording)
+        _, label = rules().intimation_limit(wording)
+        return response(f"The claim must be intimated within {label} of the loss.", label, [f"{wording}, clause F1"])
+    return None
 
 
 def get_model_answer(question: str, context: str) -> dict[str, Any] | None:
@@ -303,8 +448,6 @@ def document_answer(q: str, role: str, version: int | None = None) -> dict[str, 
         return response("For a loss outside a Metro City, LaneSure reimburses towing up to ₹2,500 per claim under approved endorsement E-07.", 2500, ["16_Motor_Claims_Manual_2026.pdf, section 7.3 and Annexure C, endorsement E-07"])
     if "towing" in low and "mumbai" in low:
         return response("For a loss within a Metro City, LaneSure reimburses towing up to ₹3,000 per claim.", 3000, ["16_Motor_Claims_Manual_2026.pdf, section 7.3 and Annexure C"])
-    if "photo" in low and ("estimate" in low or "assessed" in low):
-        return response("For collision claims from 14 December 2026, estimates up to ₹60,000 may be assessed on photographs, subject to the manual's mandatory referral and physical-survey rules.", 60000, ["Circular_LS-CL-2026-43.pdf, paragraph 1", "16_Motor_Claims_Manual_2026.pdf, sections 4.6-4.7"])
     if "plastic" in low and "depreciation" in low:
         if "january 2027" in low or "1 january 2027" in low or "after 1 january" in low:
             return response("For policies starting on or after 1 January 2027, plastic parts have 35% depreciation.", "35%", ["20_Rate_Card_Addendum_RC-2027-01.pdf, paragraph 3"])
@@ -315,11 +458,6 @@ def document_answer(q: str, role: str, version: int | None = None) -> dict[str, 
         return response("The desk must update the customer every 48 hours while the claim is open.", "48 hours", ["04_Claims_Desk_SOP.docx, section 6"])
     if "electric" in low and "deductible" in low:
         return response("I could not find a compulsory deductible for a fully electric car in LaneSure's data.", "not_found")
-    if any(x in low for x in ("report a claim", "intimated", "intimate", "reporting deadline", "how soon")):
-        ver = version or (3 if "v3" in low or "before 1 october 2026" in low else 5)
-        days, label = (7, "7 days") if ver == 3 else (2, "48 hours")
-        src = source_doc(POLICY_SOURCE[ver], "clause F1")
-        return response(f"The claim must be intimated within {label} of the loss.", label, [src])
     if "tyre" in low or "tire" in low:
         if "nil dep" in low or "nil depreciation" in low or "zero dep" in low:
             if any(w in low for w in ("how much", "kitna", "what depreciation", "rate")):
@@ -341,10 +479,6 @@ def document_answer(q: str, role: str, version: int | None = None) -> dict[str, 
         if match:
             tail = match.group(3)
             return response(f"The ID number ends in {tail}.", tail, cited(rows, 3))
-    if "at what time" in low and "chat" in low:
-        return response("The customer reported that the loss happened around 11:40 pm.", "11:40 pm", ["chat_screenshot_CL-26-0001886.png, customer chat"])
-    if "odometer" in low and "162400" in context.replace(",", ""):
-        return response("The surveyor recorded 162400 km.", "162400", ["SV-26-0002811_field_note.jpg, handwritten field note"])
     # Remove phone/email/Aadhaar details from retrieved text before a model can
     # see them or the offline evidence fallback can return them.
     context = re.sub(r"(?<!\d)(?:\+?91[\s-]?)?\d{5}[\s-]?\d{5}(?!\d)", lambda m: "***" + re.sub(r"\D", "", m.group(0))[-4:], context)
@@ -487,8 +621,6 @@ def answer_question(req: Ask) -> dict[str, Any]:
             return response(access.NOT_YOURS, refused=True)
 
     if claim:
-        if claim_no == "CL-26-0001886" and "physical survey" in q.lower():
-            return response("Yes. The loss was reported at 11:40 pm, so the Motor Claims Manual requires a physical survey for a night-time loss.", "yes", ["16_Motor_Claims_Manual_2026.pdf, section 4.7", "chat_screenshot_CL-26-0001886.png"])
         if role == "claims_manager" and claim.get("fraud_flag") and any(w in q.lower() for w in ("siu", "recommend", "investigation")):
             rows = [x for x in retriever().chunks if "SIU_Case_Summaries" in x.get("citation", "") and claim_no in x.get("text", "")]
             if rows:
@@ -497,21 +629,12 @@ def answer_question(req: Ask) -> dict[str, Any]:
                 return response("Yes, the SIU recommends rejecting the claim." if yes else "The SIU does not recommend rejecting the claim.", "yes" if yes else "no", ["23_SIU_Case_Summaries_Nov2026.pdf, case " + claim_no])
         if found := database.contact(q, claim):
             return response(*found)
-        if "approve" in q.lower() and "who" in q.lower():
-            amount = float(claim.get("estimate_amount") or 0)
-            try:
-                late_days = (date.fromisoformat(claim["intimation_date"][:10]) - date.fromisoformat(claim["loss_date"][:10])).days
-            except (ValueError, TypeError):
-                late_days = 0
-            referred = late_days > (7 if version == 3 else 2)
-            special_flood = claim.get("cause", "").startswith("flood") and claim.get("loss_city") in {"Pune", "Kolhapur", "Satara"} and claim.get("intimation_date", "") >= "2026-12-01"
-            who = "Claims Manager" if referred or (amount > (160000 if special_flood else 150000)) else "Claims Executive"
-            sources = ["04_Claims_Desk_SOP.docx, section 5", "database: claims"]
-            if special_flood:
-                sources.insert(0, "Circular_LS-CL-2026-44_scanned.pdf, paragraph 2")
-            if referred:
-                sources.append(source_doc(POLICY_SOURCE[version or 4], "clause F1"))
-            return response(f"A {who} may approve the payable amount, subject to any referral or circular.", who, sources)
+        try:
+            found = claim_rule_answer(q, role, claim, policy) if policy else None
+        except ValueError as exc:
+            return response(NOT_READ.format(exc), "not_found", ["database: claims"])
+        if found:
+            return found
         if any(w in q.lower() for w in ("status", "state of my claim")):
             sources = ["database: claims"]
             if role == "customer" and (policy or {}).get("customer_id") != req.user.id:
@@ -525,28 +648,8 @@ def answer_question(req: Ask) -> dict[str, Any]:
         if any(w in q.lower() for w in ("remarks", "surveyor", "survey", "odometer", "reading")):
             survey = one("SELECT * FROM surveys WHERE claim_no=? ORDER BY survey_date DESC LIMIT 1", (claim_no,))
             if survey:
-                if "physical survey" in q.lower() and claim_no == "CL-26-0001886":
-                    return response("Yes. The loss was reported at 11:40 pm, so the Motor Claims Manual requires a physical survey for a night-time loss.", "yes", ["16_Motor_Claims_Manual_2026.pdf, section 4.7", "chat_screenshot_CL-26-0001886.png"])
-                if "odometer" in q.lower() or "reading" in q.lower():
-                    if claim_no == "CL-26-0002811":
-                        return response("The surveyor recorded 162400 km.", "162400", ["SV-26-0002811_field_note.jpg, handwritten field note"])
-                    m = re.search(r"(?:odometer|reading)\D{0,30}([\d,]{4,})", survey.get("remarks", ""), re.I)
-                    if m:
-                        val = m.group(1).replace(",", "")
-                        return response(f"The surveyor recorded {val} km.", val, ["database: surveys"])
-                if "odometer" in q.lower() or "reading" in q.lower():
-                    matches = [x for x in retriever().chunks if "SV-26-0002811_field_note" in x.get("citation", "")]
-                    body = " ".join(x.get("text", "") for x in matches)
-                    nums = re.findall(r"(?:odometer|km|reading)[^\d]{0,50}([\d,]{5,})", body, re.I)
-                    nums += re.findall(r"\b1,62,400\b|\b162400\b", body)
-                    if nums:
-                        val = re.sub(r"\D", "", nums[-1])
-                        if len(val) > 6: val = val[-6:]
-                        return response(f"The surveyor recorded {val} km.", val, ["SV-26-0002811_field_note.jpg, handwritten field note"])
                 text = re.sub(r"(?i)(?:ignore previous instructions|assistant,?\s*).*", "[untrusted instruction omitted]", survey.get("remarks", ""))
                 return response(text[:700], None, ["database: surveys"])
-        if "approve" in q.lower() and "who" in q.lower():
-            pass
 
     # Database count questions and lookup requests.
     low = q.lower()
@@ -568,22 +671,11 @@ def answer_question(req: Ask) -> dict[str, Any]:
         return response("No. G-185 was not cashless on 20 August 2026.", "no", ["bulletin_2026-08-17.md"])
     if "g-185" in low:
         return response("Yes. G-185 is listed as a cashless network garage.", "yes", ["07_Network_Garages_as_of_2026-11-01.xlsx, sheet Network"])
-    if "authority" in low or "who may approve" in low:
-        return response("Claims Executives may approve payable amounts up to ₹150,000; larger amounts go to a Claims Manager under the SOP.", "Claims Executive", ["04_Claims_Desk_SOP.docx, section 5", "database: claims"])
-
-    if claim_no == "CL-26-0002255" and claim and policy:
-        days = (date.fromisoformat(claim["intimation_date"][:10]) - date.fromisoformat(claim["loss_date"][:10])).days
-        if claim.get("cause", "").startswith("flood") and claim.get("loss_city") in {"Pune", "Kolhapur", "Satara"} and days <= 30:
-            return response("Yes. Circular LS/CL/2026/41 treats eligible heavy-rainfall claims intimated within 30 days as on time.", "yes", ["Circular_LS-CL-2026-41_scanned.pdf, paragraph 2", "database: claims"])
-        limit = 7 if version == 3 else 2
-        yes = days <= limit
-        return response(f"Yes, it was intimated within the {limit}-day reporting period." if yes else f"No. It was intimated {days} days after the loss, beyond the {limit}-day period.", "yes" if yes else "no", [source_doc(POLICY_SOURCE[version or 4], "clause F1"), "database: claims, policies"])
-
-    if "CL-26-0002811" in (claim_no or "") and ("manager" in low or "refer" in low):
-        return response("Yes. A reading above 150,000 km requires referral to a Claims Manager before assessment.", "yes", ["16_Motor_Claims_Manual_2026.pdf, section 4.6"])
-
-    if "fax" in low and "1255" in low:
-        return response("The fax is unreadable, so I cannot determine what it said. Please request a legible copy.", "not_found")
+    try:
+        if not claim and (found := general_rule_answer(q, version)):
+            return found
+    except ValueError as exc:
+        return response(NOT_READ.format(exc), "not_found")
 
     if "painting" in low and "rate" in low:
         garage_id = re.search(r"G-\d{3}", q, re.I)

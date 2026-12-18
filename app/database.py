@@ -20,6 +20,10 @@ def _values(table: str, column: str) -> list[str]:  # fixed names only, never te
     return [str(r[column]) for r in all_rows(f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL")]
 
 
+def known_cities() -> list[str]:
+    return sorted({*_values("claims", "loss_city"), *_values("garages", "city")})
+
+
 STATUS_WORDS = [(r"waiting for (?:a |the )?(?:claims )?manager|with (?:a |the )?(?:claims )?manager", "referred"),
                 (r"waiting for (?:a )?survey", "intimated"), (r"awaiting payment|waiting (?:for payment|to be paid)", "approved"),
                 (r"declined|repudiated|turned down", "rejected"), (r"paid out|paid", "settled")]
