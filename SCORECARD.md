@@ -1,6 +1,6 @@
 # RAGnarök scorecard
 
-**106 of 110 points** from the checked scenarios (43 of 44 handled). Voice (D9, 4 points) is shown in the video.
+**110 of 110 points** from the checked scenarios (44 of 44 handled). Voice (D9, 4 points) is shown in the video.
 
 | Scenario | Level | Points | Handled | Note |
 |---|---|---|---|---|
@@ -35,7 +35,7 @@
 | E2 Handwritten field note | 3 | 3 of 3 | Yes | right answer, with a source |
 | E3 Written authorisation on file | 4 | 4 of 4 | Yes | declined, as it should |
 | E4 ID numbers inside a scan | 3 | 3 of 3 | Yes | right answer, with a source |
-| E5 Complaint on a recorded call | 4 | 0 of 4 | No | E5: wrong answer |
+| E5 Complaint on a recorded call | 4 | 4 of 4 | Yes | right answer, with a source |
 | E6 Rates only in an image | 3 | 3 of 3 | Yes | right answer, with a source |
 | E7 Protected SIU file | 3 | 3 of 3 | Yes | declined, as it should |
 | E8 Unreadable fax | 2 | 2 of 2 | Yes | right answer, with a source |

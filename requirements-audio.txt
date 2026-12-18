@@ -1,2 +1,0 @@
-# Optional local Whisper engine; first use downloads the selected model.
-faster-whisper>=1.1

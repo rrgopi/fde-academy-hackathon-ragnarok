@@ -21,7 +21,7 @@ if _ENV_FILE.exists():
         _key, _sep, _value = _line.strip().partition("=")
         if _sep and _key and not _key.startswith("#"):
             os.environ.setdefault(_key, _value.strip().strip("\"'"))
-from hackathon.audio import TranscriptionUnavailable, transcribe_path
+from app.audio import TranscriptionUnavailable, transcribe_path
 
 DATA_ROOT = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA_DIR = DATA_ROOT / "documents" if (DATA_ROOT / "documents").is_dir() else DATA_ROOT
