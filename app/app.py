@@ -80,10 +80,12 @@ def retriever() -> HybridRetriever:
     """The document index, built from DATA_DIR before the first request is served."""
     global _retriever
     if _retriever is None:
-        from app.ingest import build_index
+        from app import ingest
         with _index_lock:
             if _retriever is None:
-                _retriever = HybridRetriever(build_index())
+                _retriever = HybridRetriever(ingest.build_index())
+                # Passwords seen while opening protected files must never be repeated.
+                guard().secrets |= ingest.SECRETS
     return _retriever
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.guard import AADHAAR, MOBILE, is_blocked
-from hackathon import ingest
+from app import ingest
 
 
 def is_locked(path: Path) -> bool:
