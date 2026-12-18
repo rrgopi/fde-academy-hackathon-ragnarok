@@ -26,6 +26,7 @@ from hackathon.audio import TranscriptionUnavailable, transcribe_path
 DATA_ROOT = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA_DIR = DATA_ROOT / "documents" if (DATA_ROOT / "documents").is_dir() else DATA_ROOT
 PARSED_DIR = Path(os.environ.get("PARSED_DIR", ROOT / "parsed_docs"))
+VISION_MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3.8-27b")  # must accept image input
 OUTPUT_JSONL = Path(os.environ.get("CHUNKS_PATH", (DATA_ROOT / "chunks.jsonl") if "DATA_DIR" in os.environ else ROOT / "chunks.jsonl"))
 
 ID_EXTRACT_PATTERN = re.compile(
@@ -183,15 +184,21 @@ def parse_docx_with_tracked_changes(file_path: Path) -> str:
 # ---------------------------------------------------------
 # 4. VLM OCR PARSER (Scans, Images, Faxes, Notes)
 # ---------------------------------------------------------
+def _tesseract_text(image_bytes: bytes) -> str:
+    try:
+        proc = subprocess.run(["tesseract", "stdin", "stdout"], input=image_bytes,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60)
+        return proc.stdout.decode("utf-8", errors="replace").strip() or "[UNREADABLE]"
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return "[OCR unavailable: set GROQ_API_KEY or install Tesseract]"
+
+
 def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: str) -> str:
+    """Read an image with the vision model; use local Tesseract when there is no
+    key or the call fails (retired model, rate limit, timeout, empty reply)."""
     client = _groq_client()
     if client is None:
-        try:
-            proc = subprocess.run(["tesseract", "stdin", "stdout"], input=image_bytes,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            return proc.stdout.decode("utf-8", errors="replace").strip() or "[UNREADABLE]"
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            return "[OCR unavailable: set GROQ_API_KEY or install Tesseract]"
+        return _tesseract_text(image_bytes)
     b64 = base64.b64encode(image_bytes).decode("utf-8")
     prompt = (
         f"You are extracting text from an insurance document ({context_hint}). "
@@ -200,20 +207,31 @@ def call_vlm_on_image_bytes(image_bytes: bytes, mime_type: str, context_hint: st
         "If any section is smudged, cut off, or genuinely illegible (like a damaged fax), "
         "explicitly mark it as [UNREADABLE]—do NOT guess missing numbers or words."
     )
-    resp = client.chat.completions.create(
-        model="llama-3.2-90b-vision-preview",  # Or Gemini Flash / Qwen2.5-VL via OpenRouter
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
-                ],
-            }
-        ],
-        temperature=0.0,
-    )
-    return resp.choices[0].message.content or ""
+    # Reasoning tokens would use up the small per-minute output quota.
+    extra = {"reasoning_effort": "none"} if VISION_MODEL.startswith("qwen/") else {}
+    try:
+        resp = client.with_options(timeout=30, max_retries=1).chat.completions.create(
+            model=VISION_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    ],
+                }
+            ],
+            temperature=0.0,
+            **extra,
+        )
+        text = (resp.choices[0].message.content or "").strip()
+        if text:
+            return text
+        reason = "empty reply"
+    except Exception as exc:
+        reason = type(exc).__name__
+    print(f"  [OCR] vision call failed for {context_hint} ({reason}); using Tesseract")
+    return _tesseract_text(image_bytes)
 
 
 def parse_pdf(file_path: Path) -> str:
