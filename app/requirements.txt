@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic
+openai
+rank-bm25
+pymupdf
+openpyxl
+pyyaml
+groq
+python-docx

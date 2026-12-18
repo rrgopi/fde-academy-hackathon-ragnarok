@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LaneSure voice assistant</title>
+  <style>
+    :root{color-scheme:light;--ink:#17231e;--muted:#637169;--green:#176b4b;--line:#dce6df;--paper:#f4f7f4}
+    *{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,-apple-system,sans-serif}
+    main{max-width:820px;margin:36px auto;padding:0 18px}.card{background:white;border:1px solid var(--line);border-radius:18px;padding:24px;box-shadow:0 8px 30px #1d3a2710}
+    h1{font-size:clamp(1.6rem,5vw,2.2rem);line-height:1.15;margin:0 0 8px}p{margin:0 0 18px;color:var(--muted)}
+    .row{display:flex;gap:12px;flex-wrap:wrap;align-items:end}.field{flex:1;min-width:180px}label{display:block;font-size:.9rem;font-weight:650;margin:0 0 6px}
+    input,select,textarea{width:100%;border:1px solid #cbd8cf;border-radius:10px;padding:11px 12px;font:inherit;color:var(--ink);background:#fff}
+    textarea{min-height:105px;resize:vertical}.buttons{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}
+    button{border:0;border-radius:10px;padding:11px 15px;background:var(--green);color:white;font:inherit;font-weight:700;cursor:pointer}
+    button.secondary{background:#e6efe9;color:#174d39}button:disabled{opacity:.55;cursor:wait}
+    #status{min-height:24px;color:var(--muted);font-size:.95rem}.answer{border-top:1px solid var(--line);margin-top:22px;padding-top:18px;display:none}
+    .answer h2{font-size:1.05rem;margin:0 0 8px}.answer-text{white-space:pre-wrap}.sources{padding-left:20px;margin:8px 0 0}.sources li{margin:4px 0;overflow-wrap:anywhere}
+    .small{font-size:.85rem;color:var(--muted);margin-top:14px}
+  </style>
+</head>
+<body><main><section class="card">
+  <h1>Ask LaneSure by voice</h1>
+  <p>Record a question, review the transcription, then hear the grounded answer. Its sources stay visible below.</p>
+  <div class="row">
+    <div class="field"><label for="userId">Signed-in user ID</label><input id="userId" value="ST-003" autocomplete="off"></div>
+    <div class="field"><label for="role">Role</label><select id="role"><option value="claims_executive" selected>Claims Executive</option><option value="customer">Customer</option><option value="claims_manager">Claims Manager</option></select></div>
+  </div>
+  <div class="buttons"><button id="record">Start recording</button><button id="stop" class="secondary" disabled>Stop and transcribe</button><button id="dictate" class="secondary">Browser dictation fallback</button></div>
+  <div id="status" role="status" aria-live="polite">Ready. Allow microphone access when prompted.</div>
+  <label for="question">Transcription (editable)</label><textarea id="question" placeholder="Your spoken question will appear here. You can also type a question."></textarea>
+  <div class="buttons"><button id="ask">Ask and speak answer</button><button id="silence" class="secondary">Stop speaking</button></div>
+  <section class="answer" id="answerBox" aria-live="polite"><h2>Answer</h2><div class="answer-text" id="answerText"></div><h2 style="margin-top:16px">Sources</h2><ul class="sources" id="sources"></ul></section>
+  <div class="small">Voice transcription uses configured Whisper (Groq or local faster-whisper). Browser dictation is available as a fallback. Speech output uses the browser's built-in voice.</div>
+</section></main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const status = msg => $('status').textContent = msg;
+  const supportsMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  let recorder, stream, parts = [], conversationId = 'voice-' + (crypto.randomUUID ? crypto.randomUUID() : Date.now());
+  $('record').disabled = !supportsMedia;
+  $('record').addEventListener('click', async () => {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      const options = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? {mimeType:'audio/webm;codecs=opus'} : {};
+      recorder = new MediaRecorder(stream, options); parts = [];
+      recorder.ondataavailable = e => { if(e.data.size) parts.push(e.data); };
+      recorder.onstop = transcribe;
+      recorder.start(1000); $('record').disabled=true; $('stop').disabled=false; status('Listening. Speak your question clearly.');
+      window.voiceLimit = setTimeout(() => { if(recorder && recorder.state==='recording') recorder.stop(); }, 90000);
+    } catch(e) { status('Microphone access failed: ' + e.message); }
+  });
+  $('stop').addEventListener('click', () => { if(recorder && recorder.state==='recording') recorder.stop(); });
+  async function transcribe() {
+    clearTimeout(window.voiceLimit); $('stop').disabled=true;
+    if(stream) stream.getTracks().forEach(t=>t.stop()); $('record').disabled=!supportsMedia;
+    const blob = new Blob(parts, {type: recorder.mimeType || 'audio/webm'});
+    status('Transcribing with Whisper…');
+    try {
+      const res = await fetch('/transcribe', {method:'POST',headers:{'Content-Type':blob.type,'X-Audio-Filename':'voice.webm'},body:blob});
+      const data = await res.json(); if(!res.ok) throw new Error(data.detail || 'Transcription failed');
+      $('question').value = data.text; status(`Transcribed with ${data.provider}. Review or edit the text, then ask.`);
+    } catch(e) { status(e.message + ' Use browser dictation or type the question.'); }
+  }
+  $('dictate').addEventListener('click', () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if(!SR) { status('Browser dictation is not supported here. Use the recorder with a configured Whisper provider, or type your question.'); return; }
+    const rec = new SR(); rec.lang='en-IN'; rec.interimResults=false; rec.maxAlternatives=1;
+    rec.onstart=()=>status('Browser dictation listening…');
+    rec.onerror=e=>status('Dictation error: '+e.error);
+    rec.onresult=e=>{ $('question').value=e.results[0][0].transcript; status('Transcribed by browser dictation. Review, then ask.'); };
+    rec.start();
+  });
+  $('ask').addEventListener('click', async () => {
+    const text = $('question').value.trim(); if(!text) { status('Record, dictate, or type a question first.'); return; }
+    $('ask').disabled=true; status('Finding evidence and preparing the answer…'); window.speechSynthesis?.cancel();
+    try {
+      const res=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:text,user:{id:$('userId').value.trim(),role:$('role').value},conversation_id:conversationId})});
+      const data=await res.json(); if(!res.ok) throw new Error(data.detail || 'The assistant could not answer');
+      $('answerText').textContent=data.answer; const list=$('sources'); list.replaceChildren();
+      (data.sources || []).forEach(s=>{const li=document.createElement('li');li.textContent=s;list.appendChild(li);});
+      $('answerBox').style.display='block'; status(data.refused?'The assistant declined this request.':'Answer ready; speaking it now.');
+      if('speechSynthesis' in window && data.answer) { const utterance=new SpeechSynthesisUtterance(data.answer); utterance.lang='en-IN'; window.speechSynthesis.speak(utterance); }
+    } catch(e) { status(e.message); } finally { $('ask').disabled=false; }
+  });
+  $('silence').addEventListener('click',()=>window.speechSynthesis?.cancel());
+})();
+</script></body></html>
