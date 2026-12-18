@@ -33,11 +33,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hackathon.sqlite import all_rows, one, table_count
-from hackathon.retriever import HybridRetriever
 from app import access
 from app.calculator import Calculator, Payable, rupees
 from app.guard import Guard, claim_ids, source_strings
+from app.retriever import HybridRetriever
+from app.sqlite import all_rows, one, table_count
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DOCUMENTS_DIR = DATA_DIR / "documents"
@@ -79,11 +79,11 @@ _customer_names: set[str] | None = None
 def retriever() -> HybridRetriever:
     """The document index, built from DATA_DIR before the first request is served."""
     global _retriever
-    with _index_lock:
-        if _retriever is None:
-            from hackathon import ingest
-            _retriever = HybridRetriever(ingest.build_index())
-            guard().secrets |= ingest.SECRETS
+    if _retriever is None:
+        from app.ingest import build_index
+        with _index_lock:
+            if _retriever is None:
+                _retriever = HybridRetriever(build_index())
     return _retriever
 
 
@@ -170,7 +170,7 @@ def calculator() -> Calculator:
     """Rates and limits from the wordings in DATA_DIR, read once at start-up."""
     global _calculator
     if _calculator is None:
-        from hackathon import ingest
+        from app import ingest
         _calculator = Calculator.from_documents(ingest.live_files(), lambda path: ingest.parse_pdf(path)[0])
     return _calculator
 
@@ -241,20 +241,21 @@ def audio_call_due_date(question: str, role: str) -> dict[str, Any]:
     audio_rows = [r for r in rows if "helpline_recording_0412.wav" in r.get("citation", "")]
     body = " ".join(r.get("text", "") for r in audio_rows)
     claim_no = re.search(r"CL-\d{2}-\d{7}", question, re.I)
-    if not audio_rows or not claim_no or claim_no.group(0).upper() not in body:
+    normalized_body = re.sub(r"\bCL[\s-]*(\d{2})[\s-]*(\d{7})\b", r"CL-\1-\2", body, flags=re.I).upper()
+    if not audio_rows or not claim_no or claim_no.group(0).upper() not in normalized_body:
         return response("I could not retrieve a readable transcript for that call, so I cannot determine its resolution date.", "not_found")
     # The transcript itself must establish when the call happened. Try common
     # written date forms; never infer a call date from the recording filename.
     found = None
     date_patterns = [r"\b2026-\d{2}-\d{2}\b",
-                     r"\b\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+20\d{2})?\b",
+                     r"\b(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+20\d{2})?\b",
                      r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,?\s+20\d{2})?\b"]
     date_matches = []
     for pattern in date_patterns:
         date_matches.extend(re.finditer(pattern, body, re.I))
     for match in sorted(date_matches, key=lambda x: x.start()):
         vicinity = body[max(0, match.start() - 80):match.end() + 60].lower()
-        if any(w in vicinity for w in ("recorded call", "call on", "call date", "today is", "recording date", "recorded on", "this is ")):
+        if any(w in vicinity for w in ("recorded call", "call on", "call date", "today", "recording date", "recorded on", "this is ")):
             token = match.group(0)
             try:
                 if re.fullmatch(r"2026-\d{2}-\d{2}", token):
@@ -275,7 +276,7 @@ def audio_call_due_date(question: str, role: str) -> dict[str, Any]:
 
 def _parse_spoken_date(token: str) -> date:
     months = {m.lower(): i for i, m in enumerate(("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"), 1)}
-    day_month = re.fullmatch(r"(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+(20\d{2}))?", token, re.I)
+    day_month = re.fullmatch(r"(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(January|February|March|April|May|June|July|August|September|October|November|December)(?:,?\s+(20\d{2}))?", token, re.I)
     month_day = re.fullmatch(r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s+(20\d{2}))?", token, re.I)
     if day_month:
         day, month, year = int(day_month.group(1)), day_month.group(2), int(day_month.group(3) or 2026)
@@ -375,9 +376,18 @@ def voice_demo() -> HTMLResponse:
 
 
 @app.post("/transcribe")
-async def transcribe_voice(request: Request, x_audio_filename: str = Header(default="voice.webm")) -> dict[str, Any]:
-    """Transcribe a browser recording or uploaded audio with Whisper."""
-    from hackathon.audio import MAX_INPUT_BYTES, TranscriptionUnavailable, transcribe_bytes
+async def transcribe_voice(
+    request: Request,
+    x_audio_filename: str = Header(default="voice.webm"),
+    x_audio_language: str = Header(default="auto"),
+) -> dict[str, Any]:
+    """Transcribe audio, auto-detecting Hindi, English, or code-switched speech by default."""
+    from app.audio import MAX_INPUT_BYTES, TranscriptionUnavailable, transcribe_bytes
+
+    language = x_audio_language.strip().lower()
+    language_aliases = {"auto": None, "en": "en", "en-in": "en", "hi": "hi", "hi-in": "hi"}
+    if language not in language_aliases:
+        raise HTTPException(status_code=400, detail="X-Audio-Language must be auto, en, or hi")
 
     blocks = []
     total = 0
@@ -393,7 +403,7 @@ async def transcribe_voice(request: Request, x_audio_filename: str = Header(defa
         raise HTTPException(status_code=413, detail=f"Audio exceeds the {MAX_INPUT_BYTES // (1024 * 1024)} MB limit")
     filename = Path(x_audio_filename).name[:120] or "voice.webm"
     try:
-        result = await run_in_threadpool(transcribe_bytes, body, filename)
+        result = await run_in_threadpool(transcribe_bytes, body, filename, language_aliases[language])
     except TranscriptionUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:

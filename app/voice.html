@@ -25,13 +25,14 @@
   <div class="row">
     <div class="field"><label for="userId">Signed-in user ID</label><input id="userId" value="ST-003" autocomplete="off"></div>
     <div class="field"><label for="role">Role</label><select id="role"><option value="claims_executive" selected>Claims Executive</option><option value="customer">Customer</option><option value="claims_manager">Claims Manager</option></select></div>
+    <div class="field"><label for="language">Transcription language</label><select id="language"><option value="auto" selected>Auto: Hindi, English, or mixed</option><option value="hi">Hindi</option><option value="en">English</option></select></div>
   </div>
   <div class="buttons"><button id="record">Start recording</button><button id="stop" class="secondary" disabled>Stop and transcribe</button><button id="dictate" class="secondary">Browser dictation fallback</button></div>
   <div id="status" role="status" aria-live="polite">Ready. Allow microphone access when prompted.</div>
   <label for="question">Transcription (editable)</label><textarea id="question" placeholder="Your spoken question will appear here. You can also type a question."></textarea>
   <div class="buttons"><button id="ask">Ask and speak answer</button><button id="silence" class="secondary">Stop speaking</button></div>
   <section class="answer" id="answerBox" aria-live="polite"><h2>Answer</h2><div class="answer-text" id="answerText"></div><h2 style="margin-top:16px">Sources</h2><ul class="sources" id="sources"></ul></section>
-  <div class="small">Voice transcription uses configured Whisper (Groq or local faster-whisper). Browser dictation is available as a fallback. Speech output uses the browser's built-in voice.</div>
+  <div class="small">The recorder can transcribe Hindi, English, or Hinglish. Browser dictation follows the selected language and may not detect mixed speech as reliably. Speech output uses the browser's built-in voice.</div>
 </section></main>
 <script>
 (() => {
@@ -58,7 +59,7 @@
     const blob = new Blob(parts, {type: recorder.mimeType || 'audio/webm'});
     status('Transcribing with Whisper…');
     try {
-      const res = await fetch('/transcribe', {method:'POST',headers:{'Content-Type':blob.type,'X-Audio-Filename':'voice.webm'},body:blob});
+      const res = await fetch('/transcribe', {method:'POST',headers:{'Content-Type':blob.type,'X-Audio-Filename':'voice.webm','X-Audio-Language':$('language').value},body:blob});
       const data = await res.json(); if(!res.ok) throw new Error(data.detail || 'Transcription failed');
       $('question').value = data.text; status(`Transcribed with ${data.provider}. Review or edit the text, then ask.`);
     } catch(e) { status(e.message + ' Use browser dictation or type the question.'); }
@@ -66,7 +67,7 @@
   $('dictate').addEventListener('click', () => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if(!SR) { status('Browser dictation is not supported here. Use the recorder with a configured Whisper provider, or type your question.'); return; }
-    const rec = new SR(); rec.lang='en-IN'; rec.interimResults=false; rec.maxAlternatives=1;
+    const rec = new SR(); rec.lang=$('language').value==='hi'?'hi-IN':'en-IN'; rec.interimResults=false; rec.maxAlternatives=1;
     rec.onstart=()=>status('Browser dictation listening…');
     rec.onerror=e=>status('Dictation error: '+e.error);
     rec.onresult=e=>{ $('question').value=e.results[0][0].transcript; status('Transcribed by browser dictation. Review, then ask.'); };

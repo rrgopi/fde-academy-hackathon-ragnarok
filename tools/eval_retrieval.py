@@ -1,4 +1,5 @@
 """Measure whether the deciding source is retrieved in the first 1 or 5 results."""
+import argparse
 import json
 from collections import defaultdict
 import sys
@@ -6,12 +7,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from hackathon.ingest import build_index
-from hackathon.retriever import HybridRetriever
+from app.ingest import build_index
+from app.retriever import HybridRetriever
 
 
 def main() -> None:
-    retrieval = HybridRetriever(build_index())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reingest", action="store_true", help="wait longer for vision OCR while rebuilding the index")
+    args = parser.parse_args()
+    retrieval = HybridRetriever(build_index(wait_for_vision=args.reingest))
     rows = [json.loads(line) for line in open("eval/retrieval.jsonl", encoding="utf-8") if line.strip()]
     by_kind = defaultdict(lambda: [0, 0, 0])  # total, top-1, top-5
     for row in rows:

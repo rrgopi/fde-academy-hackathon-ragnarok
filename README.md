@@ -34,7 +34,9 @@ python -m pip install -r requirements-audio.txt  # optional local Whisper fallba
 python app/app.py
 ```
 
-The API can run without a model key. Add `GROQ_API_KEY` to `app/.env` for Whisper and vision OCR; alternatively install `requirements-audio.txt` for local Whisper. The `/voice` page records speech, shows the editable transcript, sends the question to `/ask`, displays its citations, and speaks the answer using browser speech synthesis. Keys are ignored by Git. The index is built from `DATA_DIR` before the first request is served. Readings of scans, images and audio come from `ingest_cache/`, keyed by file hash, so only changed files are read again. Run `python hackathon/ingest.py` to refresh that cache.
+The API can run without a model key. Add `GROQ_API_KEY` to `app/.env` for Whisper and vision OCR; alternatively install `requirements-audio.txt` for local Whisper. The `/voice` recorder auto-detects Hindi, English, and mixed Hindi-English speech; its language selector can force Hindi or English. Browser dictation fallback uses the selected single language. The page shows the editable transcript, sends the question to `/ask`, displays its citations, and speaks the answer using browser speech synthesis. Keys are ignored by Git.
+
+The index is built from `DATA_DIR` before the first request is served. Readings of scans, images and audio are cached in `ingest_cache/`, keyed by file hash, so only changed files are read again. Run `python app/ingest.py` to rebuild the index and refresh missing cache entries.
 
 ## Verify
 

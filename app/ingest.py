@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 import openpyxl
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -33,7 +33,7 @@ if _ENV_FILE.exists():
         if _sep and _key and not _key.startswith("#"):
             os.environ.setdefault(_key, _value.strip().strip("\"'"))
 from app.guard import mask_id_numbers
-from hackathon.audio import TranscriptionUnavailable, transcribe_path
+from app.audio import TranscriptionUnavailable, transcribe_path
 
 DATA_ROOT = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA_DIR = DATA_ROOT / "documents" if (DATA_ROOT / "documents").is_dir() else DATA_ROOT
@@ -322,9 +322,27 @@ def _is_full_page_scan(page: Any) -> bool:
     return any(abs(fitz.Rect(i["bbox"]).get_area()) >= 0.8 * area for i in page.get_image_info())
 
 
+def _open_pdf(file_path: Path) -> Any:
+    try:
+        return fitz.open(file_path)
+    except fitz.FileDataError as original:
+        data = file_path.read_bytes()
+        cause = str(original.__cause__ or "").lower()
+        if b"%%EOF" in data[-2048:] or "array not closed before end of file" not in cause:
+            raise
+        try:
+            doc = fitz.open(stream=data + b"\n]\nendobj\n%%EOF\n", filetype="pdf")
+        except fitz.FileDataError:
+            raise original
+        if not len(doc):
+            raise original
+        print(f"  [PDF] recovered an incomplete final object in {file_path.name}")
+        return doc
+
+
 def parse_pdf(file_path: Path) -> tuple[str, bool, bool, bool]:
     """Returns (text, read from images, every image read by the vision model, protected)."""
-    doc = fitz.open(file_path)
+    doc = _open_pdf(file_path)
     protected = bool(doc.needs_pass)
     if protected and not _unlock(doc):
         raise PermissionError("protected PDF could not be opened")
