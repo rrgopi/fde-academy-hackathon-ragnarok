@@ -1,5 +1,8 @@
+# What Cloud Build must not receive. hackathon/ holds ingestion and retrieval code, so it must be uploaded.
 .gcloudignore
 .git
 #!include:.gitignore
 screenshots/
-hackathon/
+CLAUDE.md
+docs/
+hackathon/*.pdf

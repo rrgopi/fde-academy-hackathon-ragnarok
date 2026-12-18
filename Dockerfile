@@ -15,6 +15,8 @@ RUN pip install --no-cache-dir -r app/requirements.txt \
 
 # Keep hackathon/ in the build context: app imports its ingestion and retrieval code.
 COPY --chown=appuser:appuser . .
+# /srv itself is created by root. The app writes readings of changed files to ingest_cache/.
+RUN mkdir -p ingest_cache && chown appuser:appuser /srv ingest_cache
 USER appuser
 
 # Configure the Azure Container Apps ingress target to 8000. App Service can

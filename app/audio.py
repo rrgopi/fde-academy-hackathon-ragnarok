@@ -16,8 +16,7 @@ from pathlib import Path
 from typing import Any
 
 
-ROOT = Path(__file__).resolve().parents[1]
-CACHE_DIR = Path(os.environ.get("TRANSCRIPT_CACHE_DIR", ROOT / "parsed_docs" / ".audio_cache"))
+CACHE_DIR = Path(os.environ.get("TRANSCRIPT_CACHE_DIR", Path(tempfile.gettempdir()) / "lanesure_audio_cache"))
 MAX_INPUT_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", 25 * 1024 * 1024))
 _local_model: Any = None
 _local_model_lock = threading.Lock()
@@ -105,7 +104,7 @@ def _transcribe_local(parts: list[tuple[Path, float]], language: str | None) -> 
 
 
 def transcribe_bytes(data: bytes, filename: str = "audio.wav", language: str | None = None,
-                     use_cache: bool = True) -> dict[str, Any]:
+                     use_cache: bool = False) -> dict[str, Any]:
     if not data:
         raise ValueError("The audio upload is empty")
     if len(data) > MAX_INPUT_BYTES:
