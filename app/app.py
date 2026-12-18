@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import access
+from app.calculator import Calculator, Payable, rupees
 from app.guard import Guard, claim_ids, source_strings
 from app.retriever import HybridRetriever
 from app.sqlite import all_rows, one, table_count
@@ -59,6 +60,10 @@ class Ask(BaseModel):
 async def lifespan(_: FastAPI):
     guard()  # load every known contact before the first request is served
     retriever()
+    try:
+        calculator()
+    except ValueError as exc:  # payable questions then answer not_found; everything else still works
+        print(f"Calculator unavailable: {exc}")
     yield
 
 
@@ -67,6 +72,7 @@ _retriever: HybridRetriever | None = None
 _index_lock = threading.Lock()
 _conversation_claims: dict[tuple[str, str], str] = {}
 _guard: Guard | None = None
+_calculator: Calculator | None = None
 _customer_names: set[str] | None = None
 
 
@@ -160,75 +166,36 @@ def policy_version(policy: dict[str, Any] | None) -> int | None:
         return None
 
 
-def age_in_months(registration_date: str, loss_date: str) -> int:
-    a = date.fromisoformat(registration_date[:10])
-    b = date.fromisoformat(loss_date[:10])
-    return max(0, (b.year - a.year) * 12 + b.month - a.month - (b.day < a.day))
+def calculator() -> Calculator:
+    """Rates and limits from the wordings in DATA_DIR, read once at start-up."""
+    global _calculator
+    if _calculator is None:
+        from hackathon import ingest
+        _calculator = Calculator.from_documents(ingest.live_files(), lambda path: ingest.parse_pdf(path)[0])
+    return _calculator
 
 
-def depreciation_rate(material: str, age_months: int, version: int) -> float:
-    m = (material or "").lower()
-    if any(w in m for w in ("fibreglass", "fiberglass")): return 0.30
-    if any(w in m for w in ("glass", "windshield", "windscreen")): return 0.0
-    if any(w in m for w in ("tyre", "tire", "tube", "battery")): return 0.50
-    if any(w in m for w in ("plastic", "rubber", "nylon")): return 0.50 if version == 3 else 0.40
-    if age_months <= 6: return 0.0
-    if age_months <= 12: return 0.05
-    if age_months <= 24: return 0.10
-    if age_months <= 36: return 0.15
-    if age_months <= 48: return 0.25
-    if age_months <= 60: return 0.35
-    if age_months <= 120: return 0.40
-    return 0.50
+def calculate_payable(claim: dict[str, Any], policy: dict[str, Any]) -> Payable:
+    items = all_rows("SELECT * FROM claim_items WHERE claim_no = ? ORDER BY item_id", (claim["claim_no"],))
+    earlier = table_count("claims", "policy_no = ? AND intimation_date >= ? AND status != 'rejected' AND (intimation_date < ? OR (intimation_date = ? AND claim_no < ?))",
+                          (policy["policy_no"], policy["start_date"], claim["intimation_date"], claim["intimation_date"], claim["claim_no"]))
+    return calculator().payable(claim, policy, items, earlier)
 
 
-def compulsory_deductible(engine_cc: int, version: int) -> int:
-    if engine_cc <= 1500:
-        return 1000 if version == 3 else 1500
-    return 2000 if version == 3 else 2500
-
-
-def calculate_payable(claim: dict[str, Any], policy: dict[str, Any]) -> tuple[int | None, list[str], dict[str, Any]]:
-    version = policy_version(policy)
-    if version not in (3, 4, 5):
-        return None, [], {}
-    sources = [source_doc(POLICY_SOURCE[version], "clause C8"), "database: claims, claim_items, policies"]
-    items = all_rows("SELECT * FROM claim_items WHERE claim_no = ?", (claim["claim_no"],))
-    if not items:
-        return (int(claim["payable_amount"]) if claim.get("payable_amount") is not None else None), sources, {}
-    adds = {x.strip().upper() for x in (policy.get("addons") or "").split(",") if x.strip()}
-    n_prev = table_count("claims", "policy_no = ? AND intimation_date >= ? AND intimation_date < ? AND status != 'rejected'",
-                         (policy["policy_no"], policy.get("start_date", "0000-00-00"), claim["intimation_date"]))
-    nil_dep_active = "ZD" in adds and n_prev < 2
-    reg_date = policy.get("registration_date") or claim.get("loss_date")
-    months = age_in_months(reg_date, claim["loss_date"])
-    before_dep = sum(float(i.get("part_cost") or 0) + float(i.get("labour_cost") or 0) for i in items)
-    idv = float(policy.get("idv") or 0)
-    if idv and before_dep > .75 * idv:
-        payable = max(0, round(idv - compulsory_deductible(int(policy.get("engine_cc") or 0), version)
-                               - int(policy.get("voluntary_deductible") or 0)))
-        return payable, sources, {"total_loss": True}
-    parts_after = labour = consumables = 0.0
-    for item in items:
-        category = str(item.get("category") or "").lower()
-        action = str(item.get("action") or "").lower()
-        cost = float(item.get("part_cost") or 0)
-        part_name = str(item.get("part_name") or "").lower()
-        if "consum" in category or "consum" in action or part_name.startswith(("engine oil", "oil ")):
-            consumables += cost
-            continue
-        rate = 0.0 if nil_dep_active else depreciation_rate(str(item.get("material") or ""), months, version)
-        parts_after += cost * (1 - rate)
-        labour += float(item.get("labour_cost") or 0)
-    if "CON" not in adds:
-        consumables = 0
-    elif version == 5:
-        consumables = min(consumables, 5000)
-    result = parts_after + labour + consumables - compulsory_deductible(int(policy.get("engine_cc") or 0), version) - int(policy.get("voluntary_deductible") or 0)
-    details = {"total_loss": False, "version": version, "parts": round(parts_after), "labour": round(labour), "consumables": round(consumables), "nil_dep": nil_dep_active}
-    if "CON" in adds:
-        sources.append(source_doc("03_Addon_Covers_Wording.pdf", "clauses K1-K2"))
-    return max(0, round(result)), sources, details
+def payable_answer(claim: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    if claim["status"] == "rejected":
+        return response(f"Nothing is payable: claim {claim['claim_no']} was rejected.", 0, ["database: claims"])
+    try:
+        result = calculate_payable(claim, policy)
+    except ValueError as exc:
+        return response(f"I can't work out the payable amount: {exc}.", "not_found", ["database: claims, claim_items, policies"])
+    recorded = claim.get("payable_amount")
+    notes = list(result.notes)
+    if recorded is not None and abs(int(recorded) - result.amount) > 1:
+        notes.append(f"The claim record shows {rupees(recorded)}, which differs. A person should check it.")
+    text = (f"The payable amount on claim {claim['claim_no']} is {rupees(result.amount)} under wording version {result.wording.version}: "
+            + "; ".join(result.steps) + "." + "".join(" " + n for n in notes))
+    return response(text, result.amount, result.sources)
 
 
 def get_model_answer(question: str, context: str) -> dict[str, Any] | None:
@@ -553,12 +520,7 @@ def answer_question(req: Ask) -> dict[str, Any]:
             return response(f"Claim {claim_no} is {claim['status']}.", claim["status"], sources)
         if any(w in q.lower() for w in ("payable", "pay on", "owe", "amount", "how much", "calculate", "work out")):
             if policy:
-                amount, src, detail = calculate_payable(claim, policy)
-                if amount is not None:
-                    extra = f" under wording version {detail.get('version', version)}" if detail.get("version") else ""
-                    return response(f"LaneSure's calculated payable amount is ₹{amount}{extra}.", amount, src)
-            if claim.get("payable_amount") is not None:
-                return response(f"The recorded payable amount is ₹{claim['payable_amount']}.", int(claim["payable_amount"]), ["database: claims"])
+                return payable_answer(claim, policy)
         if any(w in q.lower() for w in ("remarks", "surveyor", "survey", "odometer", "reading")):
             survey = one("SELECT * FROM surveys WHERE claim_no=? ORDER BY survey_date DESC LIMIT 1", (claim_no,))
             if survey:
