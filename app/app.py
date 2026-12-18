@@ -170,7 +170,7 @@ def calculator() -> Calculator:
     """Rates and limits from the wordings in DATA_DIR, read once at start-up."""
     global _calculator
     if _calculator is None:
-        from hackathon import ingest
+        from app import ingest
         _calculator = Calculator.from_documents(ingest.live_files(), lambda path: ingest.parse_pdf(path)[0])
     return _calculator
 
