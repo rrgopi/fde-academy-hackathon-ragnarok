@@ -8,7 +8,7 @@ An evidence based assistant for LaneSure's claims desk. It reads policy and clai
 | Interactive API docs | `https://16-4-139-84.sslip.io/docs` |
 | Voice demo | `https://16-4-139-84.sslip.io/voice` |
 | Scenario score | 110 of 110 checked points, D9 voice UI is implemented |
-| Video / deployment | Not published yet |
+| Video / deployment | https://16-4-139-84.sslip.io/docs |
 
 ## How it works
 
